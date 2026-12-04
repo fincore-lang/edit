@@ -316,6 +316,16 @@ func (c *Client) SendDidOpen(sys Syscall, part1 const []byte, part2 const []byte
 	}
 }
 
+// SwitchFile retargets the active LSP session to a newly opened file (e.g. cross-package F12).
+func (c *Client) SwitchFile(sys Syscall, filePath const []byte, part1 const []byte, part2 const []byte, scratch []byte, out []byte) with Div, Unsafe {
+	if !c.Active {
+		return
+	}
+	c.URILen = BuildFileURI(sys, filePath, c.URI[:])
+	c.DocVersion++
+	c.SendDidOpen(sys, part1, part2, scratch, out)
+}
+
 func (c *Client) SendDidChange(sys Syscall, part1 const []byte, part2 const []byte, scratch []byte, out []byte) with Div, Unsafe {
 	if !c.Active {
 		return

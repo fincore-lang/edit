@@ -14,7 +14,14 @@ const (
 	MaxFileNameLen usize = 256
 	MaxPromptLen   usize = 256
 	MaxStatusLen   usize = 192
+	MaxJumpStack   usize = 32
 )
+
+type JumpLoc struct {
+	Path    [MaxFileNameLen]byte
+	PathLen usize
+	Cursor  usize
+}
 
 type Editor struct {
 	Buf  buffer.GapBuf
@@ -72,6 +79,17 @@ type Editor struct {
 	DefCol     usize
 	LspSyncVer u64
 	IdleTicks  u32
+
+	// Cross-file F12 navigation & Jump-Back stack (Alt+Left / Ctrl+O)
+	JumpStack     [MaxJumpStack]JumpLoc
+	JumpDepth     usize
+	WantOpenFile  bool
+	OpenPathBuf   [MaxFileNameLen]byte
+	OpenPathLen   usize
+	OpenLine      usize
+	OpenCol       usize
+	OpenCursor    usize
+	OpenUseCursor bool
 }
 
 func (ed *Editor) InitDefaults(rows usize, cols usize) {
@@ -106,6 +124,9 @@ func (ed *Editor) InitDefaults(rows usize, cols usize) {
 	ed.WantDef = false
 	ed.LspSyncVer = 0
 	ed.IdleTicks = 0
+	ed.JumpDepth = 0
+	ed.WantOpenFile = false
+	ed.OpenPathLen = 0
 	ed.Lines.Sync(&ed.Buf)
 }
 
@@ -350,6 +371,63 @@ func endsWithPath(full const []byte, tail const []byte) bool {
 	return true
 }
 
+func (ed *Editor) pushJumpLoc() {
+	if ed.FileNameLen == 0 {
+		return
+	}
+	if ed.JumpDepth >= MaxJumpStack {
+		for i := usize(1); i < MaxJumpStack; i++ {
+			ed.JumpStack[i-1] = ed.JumpStack[i]
+		}
+		ed.JumpDepth = MaxJumpStack - 1
+	}
+	jl := &ed.JumpStack[ed.JumpDepth]
+	for i := usize(0); i < ed.FileNameLen; i++ {
+		jl.Path[i] = ed.FileName[i]
+	}
+	jl.PathLen = ed.FileNameLen
+	jl.Cursor = ed.Cursor
+	ed.JumpDepth++
+}
+
+func (ed *Editor) JumpBack() {
+	if ed.JumpDepth == 0 {
+		ed.SetStatusStr("Jump stack empty")
+		return
+	}
+	top := ed.JumpStack[ed.JumpDepth-1]
+	if endsWithPath(top.Path[:top.PathLen], ed.FileName[:ed.FileNameLen]) && endsWithPath(ed.FileName[:ed.FileNameLen], top.Path[:top.PathLen]) {
+		ed.JumpDepth--
+		cur := top.Cursor
+		if cur > ed.Buf.Len() {
+			cur = ed.Buf.Len()
+		}
+		ed.Cursor = cur
+		ed.HasAnchor = false
+		ed.HasDesired = false
+		ed.HoverLen = 0
+		ed.EnsureVisible()
+		ed.SetStatusStr("Jumped back")
+		return
+	}
+	if ed.Hist.IsDirty() {
+		ed.SetStatusStr("Save (Ctrl+S) first to jump back to previous file")
+		return
+	}
+	ed.JumpDepth--
+	n := top.PathLen
+	if n > MaxFileNameLen {
+		n = MaxFileNameLen
+	}
+	for i := usize(0); i < n; i++ {
+		ed.OpenPathBuf[i] = top.Path[i]
+	}
+	ed.OpenPathLen = n
+	ed.OpenCursor = top.Cursor
+	ed.OpenUseCursor = true
+	ed.WantOpenFile = true
+}
+
 // ApplyLspMsg updates diagnostics, hover popup, or cursor position from an LSP message.
 func (ed *Editor) ApplyLspMsg(msg *lsp.ParsedMsg) {
 	if msg.Kind == lsp.MsgDiagnostics {
@@ -381,6 +459,7 @@ func (ed *Editor) ApplyLspMsg(msg *lsp.ParsedMsg) {
 		}
 		// Jump directly if definition is in the current file
 		if endsWithPath(msg.DefPath[:msg.DefPathLen], ed.FileName[:ed.FileNameLen]) {
+			ed.pushJumpLoc()
 			ed.Lines.Sync(&ed.Buf)
 			ls := ed.Lines.LineStart(msg.DefLine)
 			le := ed.Lines.LineEnd(&ed.Buf, msg.DefLine)
@@ -394,12 +473,28 @@ func (ed *Editor) ApplyLspMsg(msg *lsp.ParsedMsg) {
 			ed.HoverLen = 0
 			ed.EnsureVisible()
 			var sb [96]byte
-			sn := formatTo(sb[:], "Jumped to definition at Ln %d, Col %d", u64(msg.DefLine+1), u64(msg.DefCol+1))
+			sn := formatTo(sb[:], "Jumped to Ln %d, Col %d (Alt+Left back)", u64(msg.DefLine+1), u64(msg.DefCol+1))
 			ed.SetStatus(sb[:sn])
 		} else {
-			var sb [192]byte
-			sn := formatTo(sb[:], "Definition: %s:%d:%d", msg.DefPath[:msg.DefPathLen], u64(msg.DefLine+1), u64(msg.DefCol+1))
-			ed.SetStatus(sb[:sn])
+			if ed.Hist.IsDirty() {
+				var sb [192]byte
+				sn := formatTo(sb[:], "Save (Ctrl+S) first to jump to %s:%d", msg.DefPath[:msg.DefPathLen], u64(msg.DefLine+1))
+				ed.SetStatus(sb[:sn])
+			} else {
+				ed.pushJumpLoc()
+				n := msg.DefPathLen
+				if n > MaxFileNameLen {
+					n = MaxFileNameLen
+				}
+				for i := usize(0); i < n; i++ {
+					ed.OpenPathBuf[i] = msg.DefPath[i]
+				}
+				ed.OpenPathLen = n
+				ed.OpenLine = msg.DefLine
+				ed.OpenCol = msg.DefCol
+				ed.OpenUseCursor = false
+				ed.WantOpenFile = true
+			}
 		}
 		ed.NeedRedraw = true
 	}
@@ -968,9 +1063,13 @@ func (ed *Editor) HandleEvent(ev input.Event) {
 			ed.EnsureVisible()
 			return
 		}
+		if ev.Key == 'o' {
+			ed.JumpBack()
+			return
+		}
 	}
 
-	// --- Alt shortcuts: Move line, LSP Hover (Alt+K), Go to Def (Alt+G), Next/Prev Diag (Alt+N/P) ---
+	// --- Alt shortcuts: Move line, LSP Hover (Alt+K), Go to Def (Alt+G), Jump Back (Alt+Left), Next/Prev Diag (Alt+N/P) ---
 	if alt && !ctrl {
 		if ev.Key == input.KeyUp {
 			ed.moveLine(-1)
@@ -980,6 +1079,10 @@ func (ed *Editor) HandleEvent(ev input.Event) {
 		if ev.Key == input.KeyDown {
 			ed.moveLine(1)
 			ed.EnsureVisible()
+			return
+		}
+		if ev.Key == input.KeyLeft {
+			ed.JumpBack()
 			return
 		}
 		if ev.Key == 'k' {

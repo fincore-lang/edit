@@ -59,6 +59,91 @@ func parseFileArg(arg const []byte) (const []byte, usize) {
 	return arg, 0
 }
 
+func openTargetFile(
+	ed *Editor,
+	lspCli *lsp.Client,
+	sys Syscall,
+	textBacking []byte,
+	lspScratch []byte,
+	lspOut []byte,
+) with Div, Unsafe {
+	ed.WantOpenFile = false
+	if ed.OpenPathLen == 0 {
+		return
+	}
+	var targetPath [MaxFileNameLen]byte
+	tLen := ed.OpenPathLen
+	for i := usize(0); i < tLen; i++ {
+		targetPath[i] = ed.OpenPathBuf[i]
+	}
+	// Read into lspScratch first (or directly into textBacking only if file exists & fits!)
+	// Check readability without corrupting current buffer if target is an embedded std/* path.
+	nRead, errno := term.ReadFile(sys, targetPath[:tLen], lspScratch)
+	if errno != 0 {
+		if ed.JumpDepth > 0 {
+			ed.JumpDepth--
+		}
+		var msg [192]byte
+		mn := formatTo(msg[:], "Definition (external/std): %s:%d:%d", targetPath[:tLen], u64(ed.OpenLine+1), u64(ed.OpenCol+1))
+		ed.SetStatus(msg[:mn])
+		ed.NeedRedraw = true
+		return
+	}
+	if nRead < len(lspScratch) {
+		_ = ed.Buf.Load(lspScratch[:nRead])
+	} else {
+		// Larger than 256 KiB: read full file directly into textBacking
+		nFull, err2 := term.ReadFile(sys, targetPath[:tLen], textBacking)
+		if err2 != 0 {
+			if ed.JumpDepth > 0 {
+				ed.JumpDepth--
+			}
+			ed.SetStatusStr("Failed to read target file")
+			ed.NeedRedraw = true
+			return
+		}
+		ed.Buf.AdoptPrefix(nFull)
+	}
+	ed.Hist.Reset()
+	ed.Diags.Count = 0
+	ed.Diags.ErrCount = 0
+	ed.Diags.WrnCount = 0
+	ed.HoverLen = 0
+	ed.ScrollRow = 0
+	ed.ScrollCol = 0
+	ed.HasAnchor = false
+	ed.HasDesired = false
+	ed.SetFileName(targetPath[:tLen])
+	ed.Lines.Sync(&ed.Buf)
+
+	if ed.OpenUseCursor {
+		cur := ed.OpenCursor
+		if cur > ed.Buf.Len() {
+			cur = ed.Buf.Len()
+		}
+		ed.Cursor = cur
+	} else {
+		ls := ed.Lines.LineStart(ed.OpenLine)
+		le := ed.Lines.LineEnd(&ed.Buf, ed.OpenLine)
+		pos := ls + ed.OpenCol
+		if pos > le {
+			pos = le
+		}
+		ed.Cursor = pos
+	}
+	ed.EnsureVisible()
+
+	if lspCli.Active && ed.Lang == syntax.LangFinCore {
+		ed.LspSyncVer = ed.Buf.Version()
+		lspCli.SwitchFile(sys, ed.FileName[:ed.FileNameLen], ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
+	}
+	var msg [192]byte
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	mn := formatTo(msg[:], "Opened %s:%d (Alt+Left / Ctrl+O back)", ed.FileName[:ed.FileNameLen], u64(row+1))
+	ed.SetStatus(msg[:mn])
+	ed.NeedRedraw = true
+}
+
 func saveEditorFile(ed *Editor, sys Syscall) with Div, Unsafe {
 	if ed.FileNameLen == 0 {
 		return
@@ -119,7 +204,8 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 					"  Ctrl+F          Live incremental search\n" +
 					"  Ctrl+G          Go to line\n" +
 					"  Alt+K           LSP Hover popup (type & effects at cursor)\n" +
-					"  F12 / Alt+G     LSP Go to Definition\n" +
+					"  F12 / Alt+G     LSP Go to Definition (across files & packages)\n" +
+					"  Alt+Left / ^O   Jump back to previous file/cursor\n" +
 					"  Alt+N / Alt+P   Next / Previous LSP diagnostic\n" +
 					"  Ctrl+C / X / V  Copy / Cut / Paste (+ OSC 52 clipboard)\n" +
 					"  Ctrl+A / D / K  Select all / Duplicate line / Delete line\n" +
@@ -241,6 +327,9 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 				if lspCli.ReadAvailable(sys) {
 					for lspCli.NextMessage(&ed.Diags, &lspMsg) {
 						ed.ApplyLspMsg(&lspMsg)
+						if ed.WantOpenFile {
+							openTargetFile(&ed, &lspCli, sys, textBacking, lspScratch, lspOut)
+						}
 					}
 				}
 				if !lspCli.Active {
@@ -306,6 +395,9 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 						}
 						lspCli.RequestDefinition(sys, ed.DefLine, ed.DefCol)
 					}
+				}
+				if ed.WantOpenFile {
+					openTargetFile(&ed, &lspCli, sys, textBacking, lspScratch, lspOut)
 				}
 				if ed.WantQuit {
 					break

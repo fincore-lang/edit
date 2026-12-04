@@ -40,7 +40,8 @@ finc build --deny-warnings -o edit .
 | `Ctrl+F` | Live incremental search (`Enter`/`Down` next, `Up` prev, `Esc` done) |
 | `Ctrl+G` | Go to line |
 | `Alt+K` | LSP Hover popup (FinCore type, effects & signature at cursor) |
-| `F12` / `Alt+G` | LSP Go to Definition |
+| `F12` / `Alt+G` | LSP Go to Definition (jumps across files & packages!) |
+| `Alt+Left` / `Ctrl+O` | Jump back to previous file & cursor position |
 | `Alt+N` / `Alt+P` | Jump to Next / Previous LSP diagnostic |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut (selection or current line) / Paste (+ OSC 52 sync) |
 | `Ctrl+A` | Select all |
