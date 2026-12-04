@@ -359,12 +359,16 @@ func (ed *Editor) JumpDiagnostic(dir i32) {
 }
 
 func endsWithPath(full const []byte, tail const []byte) bool {
-	if len(tail) == 0 || len(full) < len(tail) {
+	t := tail
+	if len(t) >= 2 && t[0] == '.' && t[1] == '/' {
+		t = t[2:]
+	}
+	if len(t) == 0 || len(full) < len(t) {
 		return false
 	}
-	off := len(full) - len(tail)
-	for i := usize(0); i < len(tail); i++ {
-		if full[off+i] != tail[i] {
+	off := len(full) - len(t)
+	for i := usize(0); i < len(t); i++ {
+		if full[off+i] != t[i] {
 			return false
 		}
 	}
@@ -1065,6 +1069,18 @@ func (ed *Editor) HandleEvent(ev input.Event) {
 		}
 		if ev.Key == 'o' {
 			ed.JumpBack()
+			return
+		}
+		if ev.Key == ']' {
+			if !ed.LspActive {
+				ed.SetStatusStr("LSP inactive (open a .fc file with finc installed)")
+				return
+			}
+			ed.Lines.Sync(&ed.Buf)
+			r, c := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ed.DefLine = r
+			ed.DefCol = c
+			ed.WantDef = true
 			return
 		}
 	}

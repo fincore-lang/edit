@@ -16,6 +16,7 @@ const (
 	SysKill     u64 = 62
 	SysFcntl    u64 = 72
 	SysGetcwd   u64 = 79
+	SysReadlink u64 = 89
 	SysAccess   u64 = 21
 	SysPipe2    u64 = 293
 
@@ -68,20 +69,57 @@ func isExecutable(sys Syscall, path const []byte) bool with Unsafe {
 	return ret == 0
 }
 
-// FindFincBinary locates `finc` in explicit override, local dev dirs, or $PATH.
+// FindFincBinary locates `finc` in explicit override, relative to `/proc/self/exe`,
+// workspace dirs, or $PATH.
 func FindFincBinary(sys Syscall, env Env, overridePath const []byte, out []byte) (usize, bool) with Unsafe {
 	if len(overridePath) > 0 && isExecutable(sys, overridePath) {
 		n := putBytes(out, 0, overridePath)
 		return n, true
 	}
-	// Check common workspace relative locations first
-	local1 := strView("./bin/finc")
-	if isExecutable(sys, local1) {
-		return putBytes(out, 0, local1), true
+	// Check workspace relative locations
+	if isExecutable(sys, strView("./bin/finc")) {
+		return putBytes(out, 0, strView("./bin/finc")), true
 	}
-	local2 := strView("../finc/bin/finc")
-	if isExecutable(sys, local2) {
-		return putBytes(out, 0, local2), true
+	if isExecutable(sys, strView("../finc/bin/finc")) {
+		return putBytes(out, 0, strView("../finc/bin/finc")), true
+	}
+	if isExecutable(sys, strView("./finc/bin/finc")) {
+		return putBytes(out, 0, strView("./finc/bin/finc")), true
+	}
+	if isExecutable(sys, strView("../../finc/bin/finc")) {
+		return putBytes(out, 0, strView("../../finc/bin/finc")), true
+	}
+	// Check relative to the running `edit` binary itself via /proc/self/exe
+	var selfLink [24]byte
+	_ = makeCPath(selfLink[:], strView("/proc/self/exe"))
+	var exeBuf [512]byte
+	var exeLen i64 = 0
+	unsafe {
+		exeLen = sys.Raw6(SysReadlink, ptrAddr(&selfLink[0]), ptrAddr(&exeBuf[0]), u64(len(exeBuf)-1), 0, 0, 0)
+	}
+	if exeLen > 0 {
+		el := usize(exeLen)
+		// Strip binary basename -> dir of `edit`
+		dirEnd := usize(0)
+		for i := el; i > 0; i-- {
+			if exeBuf[i-1] == '/' {
+				dirEnd = i - 1
+				break
+			}
+		}
+		if dirEnd > 0 {
+			var cand [512]byte
+			cp := putBytes(cand[:], 0, exeBuf[:dirEnd])
+			cp = putStr(cand[:], cp, "/../finc/bin/finc")
+			if isExecutable(sys, cand[:cp]) {
+				return putBytes(out, 0, cand[:cp]), true
+			}
+			cp = putBytes(cand[:], 0, exeBuf[:dirEnd])
+			cp = putStr(cand[:], cp, "/finc")
+			if isExecutable(sys, cand[:cp]) {
+				return putBytes(out, 0, cand[:cp]), true
+			}
+		}
 	}
 	// Search $PATH
 	pathVal, hasPath := env.GetEnv("PATH")

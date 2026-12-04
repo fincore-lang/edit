@@ -295,6 +295,8 @@ func ParseNext(buf const []byte) (Event, usize) {
 					ev.Key = KeyBackspace
 				} else if code == 27 {
 					ev.Key = KeyEsc
+				} else if code == 57375 {
+					ev.Key = KeyF12
 				} else if code >= 'a' && code <= 'z' && (mods&(ModCtrl|ModAlt)) != 0 {
 					ev.Key = u16(code)
 				} else if code >= 'A' && code <= 'Z' && (mods&(ModCtrl|ModAlt)) != 0 {
@@ -353,6 +355,13 @@ func ParseNext(buf const []byte) (Event, usize) {
 	if b0 >= 1 && b0 <= 26 {
 		ev.Kind = EvKey
 		ev.Key = u16('a' + (b0 - 1))
+		ev.Mods = ModCtrl
+		return ev, 1
+	}
+	if b0 == 29 {
+		// Ctrl+] (classic terminal Go-to-Definition shortcut)
+		ev.Kind = EvKey
+		ev.Key = u16(']')
 		ev.Mods = ModCtrl
 		return ev, 1
 	}
