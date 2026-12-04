@@ -381,7 +381,9 @@ func (c *Client) SendDidSave(sys Syscall) with Div, Unsafe {
 	}
 	var frame [1200]byte
 	n := BuildDidSave(c.URI[:c.URILen], frame[:])
-	_ = writeAllFD(sys, c.InFD, frame[:n])
+	if !writeAllFD(sys, c.InFD, frame[:n]) {
+		c.Stop(sys)
+	}
 }
 
 func (c *Client) RequestHover(sys Syscall, line0 usize, col0 usize) with Div, Unsafe {
@@ -393,7 +395,9 @@ func (c *Client) RequestHover(sys Syscall, line0 usize, col0 usize) with Div, Un
 	c.HoverReqID = id
 	var frame [1200]byte
 	n := BuildPosRequest(id, "textDocument/hover", c.URI[:c.URILen], line0, col0, frame[:])
-	_ = writeAllFD(sys, c.InFD, frame[:n])
+	if !writeAllFD(sys, c.InFD, frame[:n]) {
+		c.Stop(sys)
+	}
 }
 
 func (c *Client) RequestDefinition(sys Syscall, line0 usize, col0 usize) with Div, Unsafe {
@@ -405,7 +409,9 @@ func (c *Client) RequestDefinition(sys Syscall, line0 usize, col0 usize) with Di
 	c.DefReqID = id
 	var frame [1200]byte
 	n := BuildPosRequest(id, "textDocument/definition", c.URI[:c.URILen], line0, col0, frame[:])
-	_ = writeAllFD(sys, c.InFD, frame[:n])
+	if !writeAllFD(sys, c.InFD, frame[:n]) {
+		c.Stop(sys)
+	}
 }
 
 // ReadAvailable drains non-blocking bytes from child stdout into RxBuf.

@@ -557,7 +557,7 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 		}
 		if !shownDiag {
 			if vs.LspActive {
-				fb.putStr(" ^S Save  ^Z/^Y Undo  ^F Find  Alt+K Hover  F12 Def  Alt+N/P Diag  ^Q Quit")
+				fb.putStr(" ^S Save  ^Z/^Y Undo  ^F Find  Alt+K Hover  Alt+G/^] Def  Alt+N/P Diag  ^Q Quit")
 			} else {
 				fb.putStr(" ^S Save  ^Z Undo  ^Y Redo  ^F Find  ^G Line  ^C/^X/^V Copy/Cut/Paste  ^Q Quit")
 			}

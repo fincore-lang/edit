@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	EditVersion = "0.2.0"
+	EditVersion = "0.2.3"
 
 	SlabSizeBytes    usize = 16 * 1024 * 1024 // 16 MiB demand-paged virtual slab
 	TextBufBytes     usize = 8 * 1024 * 1024  // 8 MiB Gap Buffer
@@ -275,6 +275,9 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 			ed.SetStatusStr("fincore-edit v" + EditVersion + " — Ctrl+S Save  Ctrl+F Find  Ctrl+Q Quit")
 		}
 
+		// Ignore SIGPIPE so a broken LSP pipe returns EPIPE instead of killing edit
+		term.IgnoreSigPipe(sys)
+
 		// Start live `finc lsp` automatically when editing FinCore (.fc) files
 		var lspCli lsp.Client
 		if !disableLsp && ed.Lang == syntax.LangFinCore && ed.FileNameLen > 0 {
@@ -334,8 +337,14 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 				}
 				if !lspCli.Active {
 					ed.LspActive = false
+					ed.SetStatusStr("LSP disconnected")
 					ed.NeedRedraw = true
 				}
+			}
+			if !lspCli.Active && ed.LspActive {
+				ed.LspActive = false
+				ed.SetStatusStr("LSP disconnected")
+				ed.NeedRedraw = true
 			}
 
 			if !inReady {

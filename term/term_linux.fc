@@ -4,14 +4,17 @@
 package term on linux with Syscall, Unsafe, Div
 
 const (
-	SysRead      u64 = 0
-	SysWrite     u64 = 1
-	SysClose     u64 = 3
-	SysPoll      u64 = 7
-	SysIoctl     u64 = 16
-	SysFDataSync u64 = 75
-	SysOpenAt    u64 = 257
-	SysRenameAt  u64 = 264
+	SysRead        u64 = 0
+	SysWrite       u64 = 1
+	SysClose       u64 = 3
+	SysPoll        u64 = 7
+	SysRtSigaction u64 = 13
+	SysIoctl       u64 = 16
+	SysFDataSync   u64 = 75
+	SysOpenAt      u64 = 257
+	SysRenameAt    u64 = 264
+
+	SigPipe u64 = 13
 
 	AtFDCwd  u64 = 0xffffffffffffff9c // -100
 	ORdOnly  u64 = 0x0
@@ -75,6 +78,17 @@ func WriteAllFD(sys Syscall, fd i32, data const []byte) i64 with Div, Unsafe {
 
 func WriteStdout(sys Syscall, data const []byte) i64 with Div, Unsafe {
 	return WriteAllFD(sys, 1, data)
+}
+
+// IgnoreSigPipe installs SIG_IGN for SIGPIPE so a broken child pipe (e.g. LSP)
+// returns EPIPE instead of terminating the editor without restoring the TTY.
+func IgnoreSigPipe(sys Syscall) with Unsafe {
+	var act [32]byte
+	// kernel_sigaction.sa_handler = SIG_IGN (1) on Linux x86_64
+	act[0] = 1
+	unsafe {
+		_ = sys.Raw6(SysRtSigaction, SigPipe, ptrAddr(&act[0]), 0, 8, 0, 0)
+	}
 }
 
 // EnterRaw switches stdin/stdout into raw mode, alternate screen, SGR 1006 mouse,
