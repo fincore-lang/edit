@@ -1,0 +1,169 @@
+package buffer pure
+
+import (
+	"std/testing"
+)
+
+func bufEquals(g *GapBuf, want string) bool {
+	w := strView(want)
+	if g.Len() != len(w) {
+		return false
+	}
+	for i := usize(0); i < len(w); i++ {
+		if g.ByteAt(i) != w[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestGapBufInsertDeleteMoveAndUTF8(t *testing.T) {
+	var raw [512]byte
+	g := NewGapBuf(raw[:])
+	t.Assert(g.Load(strView("Здравей, свят!")), "load UTF-8 Bulgarian")
+	t.AssertEqUint(u64(g.Len()), 25, "UTF-8 byte length")
+
+	// Step forward through first 2 Cyrillic chars ("Зд" = 4 bytes)
+	p1 := g.NextChar(0)
+	p2 := g.NextChar(p1)
+	t.AssertEqUint(u64(p1), 2, "З is 2 bytes")
+	t.AssertEqUint(u64(p2), 4, "Зд is 4 bytes")
+	t.AssertEqUint(u64(g.PrevChar(p2)), 2, "PrevChar steps back 2 bytes")
+
+	// Insert in the middle & verify line index + display columns with tabs
+	t.Assert(g.Insert(16, strView("FinCore ")), "insert mid-buffer")
+	t.Assert(bufEquals(&g, "Здравей, FinCore свят!"), "UTF-8 mid-insert matches")
+
+	_ = g.Load(strView("\tЗд\nsecond line\nthird"))
+	var starts [32]u32
+	li := NewLineIndex(starts[:])
+	li.Sync(&g)
+	t.AssertEqUint(u64(li.LineCount()), 3, "3 lines")
+	row, col := li.OffsetToRowCol(li.LineStart(1) + 3)
+	t.AssertEqUint(u64(row), 1, "row 1")
+	t.AssertEqUint(u64(col), 3, "col 3")
+	// "\tЗд": tab expands to 4 cols + 2 Cyrillic chars = 6 display cols
+	t.AssertEqUint(u64(li.DisplayCol(&g, 0, li.LineEnd(&g, 0), 4)), 6, "tab + 2 Cyrillic display col == 6")
+	t.AssertEqUint(u64(li.OffsetForDisplayCol(&g, 0, 5, 4)), 3, "display col 5 maps to second Cyrillic char (byte 3)")
+}
+
+func TestUndoRedoCoalescingAndSaveDirty(t *testing.T) {
+	var raw [256]byte
+	var ops [64]UndoOp
+	var pay [512]byte
+	g := NewGapBuf(raw[:])
+	h := NewHistory(ops[:], pay[:])
+
+	t.Assert(!h.IsDirty(), "initially clean")
+
+	// Simulate typing "abc" (should coalesce into 1 undo op!)
+	_ = g.Insert(0, strView("a"))
+	h.RecordInsert(0, strView("a"), 0, 1, 0, true)
+	_ = g.Insert(1, strView("b"))
+	h.RecordInsert(1, strView("b"), 1, 2, 0, true)
+	_ = g.Insert(2, strView("c"))
+	h.RecordInsert(2, strView("c"), 2, 3, 0, true)
+
+	t.Assert(h.IsDirty(), "dirty after typing")
+	t.AssertEqUint(u64(h.UndoDepth()), 1, "coalesced 'abc' into 1 undo op")
+
+	// Save at "abc", then type "d" (must NOT coalesce across save point!)
+	h.MarkSaved()
+	t.Assert(!h.IsDirty(), "clean after save")
+	_ = g.Insert(3, strView("d"))
+	h.RecordInsert(3, strView("d"), 3, 4, 0, true)
+	t.AssertEqUint(u64(h.UndoDepth()), 2, "no coalesce across save point")
+	t.Assert(h.IsDirty(), "dirty again")
+
+	// Undo "d" -> back to clean saved "abc"
+	cur, ok := h.Undo(&g)
+	t.Assert(ok, "undo ok")
+	t.AssertEqUint(u64(cur), 3, "cursor restored to 3")
+	t.Assert(bufEquals(&g, "abc"), "text back to abc")
+	t.Assert(!h.IsDirty(), "clean at saved state")
+
+	// Undo "abc" -> empty
+	cur2, ok2 := h.Undo(&g)
+	t.Assert(ok2, "undo 2 ok")
+	t.AssertEqUint(u64(cur2), 0, "cursor at 0")
+	t.Assert(bufEquals(&g, ""), "text empty")
+	t.Assert(h.IsDirty(), "dirty before saved state")
+
+	// Redo twice -> back to "abcd"
+	_, _ = h.Redo(&g)
+	t.Assert(bufEquals(&g, "abc"), "redo 1 -> abc")
+	t.Assert(!h.IsDirty(), "clean again at saved point")
+	cur3, ok3 := h.Redo(&g)
+	t.Assert(ok3, "redo 2 ok")
+	t.AssertEqUint(u64(cur3), 4, "cursor at 4")
+	t.Assert(bufEquals(&g, "abcd"), "redo 2 -> abcd")
+}
+
+func TestSearchAndBracketMatching(t *testing.T) {
+	var raw [256]byte
+	g := NewGapBuf(raw[:])
+	_ = g.Load(strView("func foo(a [2]u8) { return bar(a[0]) }"))
+
+	// Case-insensitive forward & backward search
+	p1, ok1 := g.FindNext(strView("FOO"), 0, false)
+	t.Assert(ok1 && p1 == 5, "FindNext FOO at 5")
+	tot, idx := g.CountMatches(strView("a"), 9, false)
+	t.Assert(tot == 3 && idx == 1, "CountMatches 'a' total=3 idx=1")
+	pPrev, okP := g.FindPrev(strView("a"), 10, false)
+	t.Assert(okP && pPrev == 9, "FindPrev 'a' before 10 -> 9")
+
+	// Nested bracket matching: '(' at 8 matches ')' at 16; '{' at 18 matches '}' at 37
+	ba, bb, okB := g.FindMatchingBracket(8)
+	t.Assert(okB && ba == 8 && bb == 16, "match ( at 8 with ) at 16")
+	ca, cb, okC := g.FindMatchingBracket(38) // cursor right after '}'
+	t.Assert(okC && ca == 37 && cb == 18, "match } at 37 with { at 18")
+}
+
+// Property test: random inserts, deletes, and gap moves match a simple flat reference array.
+func PropGapBufMatchesReferenceModel(t *testing.T, gen *testing.Gen) {
+	var backing [256]byte
+	var ref [256]byte
+	refLen := usize(0)
+	g := NewGapBuf(backing[:])
+
+	for step := usize(0); step < 48; step++ {
+		action := gen.I64Range(0, 2)
+		if action == 0 && refLen+4 <= 256 {
+			pos := usize(0)
+			if refLen > 0 {
+				pos = usize(gen.I64Range(0, i64(refLen)))
+			}
+			ch := byte('a' + (gen.U64() % 26))
+			t.Assert(g.InsertByte(pos, ch), "gap insert ok")
+			for k := refLen; k > pos; k-- {
+				ref[k] = ref[k-1]
+			}
+			ref[pos] = ch
+			refLen++
+		} else if action == 1 && refLen > 0 {
+			pos := usize(gen.I64Range(0, i64(refLen-1)))
+			maxDel := refLen - pos
+			if maxDel > 6 {
+				maxDel = 6
+			}
+			cnt := usize(gen.I64Range(1, i64(maxDel)))
+			gotDel := g.Delete(pos, cnt)
+			t.AssertEqUint(u64(gotDel), u64(cnt), "delete count")
+			for k := pos; k+cnt < refLen; k++ {
+				ref[k] = ref[k+cnt]
+			}
+			refLen -= cnt
+		} else {
+			pos := usize(0)
+			if refLen > 0 {
+				pos = usize(gen.I64Range(0, i64(refLen)))
+			}
+			g.MoveGap(pos)
+		}
+
+		t.AssertEqUint(u64(g.Len()), u64(refLen), "len matches reference")
+		for i := usize(0); i < refLen; i++ {
+			t.AssertEqUint(u64(g.ByteAt(i)), u64(ref[i]), "byte matches reference")
+		}
+	}
+}

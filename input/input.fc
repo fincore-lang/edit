@@ -1,0 +1,375 @@
+// Package input implements a 100% pure, Layer-2 Total ANSI / VT100 / xterm /
+// SGR-1006 Mouse / Bracketed-Paste input sequence parser.
+package input pure
+
+const (
+	EvNone       u8 = 0
+	EvChar       u8 = 1 // UTF-8 bytes in Text[0..TextLen)
+	EvKey        u8 = 2 // Special or modified key in Key + Mods
+	EvMouse      u8 = 3 // Mouse event in MouseKind + Col + Row + Mods
+	EvPasteStart u8 = 4 // Bracketed paste begin (\x1b[200~)
+	EvPasteEnd   u8 = 5 // Bracketed paste end   (\x1b[201~)
+
+	ModShift u8 = 1
+	ModAlt   u8 = 2
+	ModCtrl  u8 = 4
+
+	KeyNone      u16 = 0
+	KeyEnter     u16 = 1
+	KeyBackspace u16 = 2
+	KeyTab       u16 = 3
+	KeyEsc       u16 = 4
+	KeyUp        u16 = 5
+	KeyDown      u16 = 6
+	KeyLeft      u16 = 7
+	KeyRight     u16 = 8
+	KeyHome      u16 = 9
+	KeyEnd       u16 = 10
+	KeyPageUp    u16 = 11
+	KeyPageDown  u16 = 12
+	KeyDelete    u16 = 13
+	KeyInsert    u16 = 14
+	// Control letters use ASCII lowercase 'a'..'z' (97..122) with ModCtrl set!
+
+	MousePress     u8 = 1
+	MouseDrag      u8 = 2
+	MouseRelease   u8 = 3
+	MouseWheelUp   u8 = 4
+	MouseWheelDown u8 = 5
+)
+
+type Event struct {
+	Kind      u8
+	Key       u16
+	Mods      u8
+	Text      [4]byte
+	TextLen   u8
+	MouseKind u8
+	Col       usize // 0-based terminal column
+	Row       usize // 0-based terminal row
+}
+
+func utf8Len(b byte) usize {
+	if b < 0x80 {
+		return 1
+	}
+	if (b & 0xE0) == 0xC0 {
+		return 2
+	}
+	if (b & 0xF0) == 0xE0 {
+		return 3
+	}
+	if (b & 0xF8) == 0xF0 {
+		return 4
+	}
+	return 1
+}
+
+func decodeXtermMods(m u32) u8 {
+	if m == 0 {
+		return 0
+	}
+	v := m - 1
+	var out u8 = 0
+	if (v & 1) != 0 {
+		out |= ModShift
+	}
+	if (v & 2) != 0 {
+		out |= ModAlt
+	}
+	if (v & 4) != 0 {
+		out |= ModCtrl
+	}
+	return out
+}
+
+func parseCSIKey(final byte) u16 {
+	if final == 'A' {
+		return KeyUp
+	}
+	if final == 'B' {
+		return KeyDown
+	}
+	if final == 'C' {
+		return KeyRight
+	}
+	if final == 'D' {
+		return KeyLeft
+	}
+	if final == 'H' {
+		return KeyHome
+	}
+	if final == 'F' {
+		return KeyEnd
+	}
+	return KeyNone
+}
+
+// ParseNext decodes the next input Event from `buf` and returns (event, bytesConsumed).
+func ParseNext(buf const []byte) (Event, usize) {
+	var ev Event
+	n := len(buf)
+	if n == 0 {
+		return ev, 0
+	}
+	b0 := buf[0]
+
+	// Escape sequence
+	if b0 == 0x1b {
+		if n == 1 {
+			ev.Kind = EvKey
+			ev.Key = KeyEsc
+			return ev, 1
+		}
+		b1 := buf[1]
+		// SS3: \x1b O <ch> (Home/End/Arrows on some terminals)
+		if b1 == 'O' && n >= 3 {
+			k := parseCSIKey(buf[2])
+			if k != KeyNone {
+				ev.Kind = EvKey
+				ev.Key = k
+				return ev, 3
+			}
+			ev.Kind = EvKey
+			ev.Key = KeyEsc
+			return ev, 1
+		}
+		// CSI: \x1b [ ...
+		if b1 == '[' {
+			if n == 2 {
+				ev.Kind = EvKey
+				ev.Key = KeyEsc
+				return ev, 1
+			}
+			// SGR 1006 Mouse: \x1b [ < btn ; col ; row (M|m)
+			if buf[2] == '<' {
+				var nums [3]u32
+				ni := usize(0)
+				i := usize(3)
+				var final byte = 0
+				for step := usize(0); step < 32 && i < n; step++ {
+					c := buf[i]
+					i++
+					if c >= '0' && c <= '9' {
+						if ni < 3 {
+							nums[ni] = nums[ni]*10 + u32(c-'0')
+						}
+					} else if c == ';' {
+						ni++
+					} else if c == 'M' || c == 'm' {
+						final = c
+						break
+					} else {
+						break
+					}
+				}
+				if final == 'M' || final == 'm' {
+					btn := nums[0]
+					ev.Kind = EvMouse
+					if nums[1] > 0 {
+						ev.Col = usize(nums[1] - 1)
+					}
+					if nums[2] > 0 {
+						ev.Row = usize(nums[2] - 1)
+					}
+					if (btn & 4) != 0 {
+						ev.Mods |= ModShift
+					}
+					if (btn & 8) != 0 {
+						ev.Mods |= ModAlt
+					}
+					if (btn & 16) != 0 {
+						ev.Mods |= ModCtrl
+					}
+					base := btn & 0x43
+					if base == 64 {
+						ev.MouseKind = MouseWheelUp
+					} else if base == 65 {
+						ev.MouseKind = MouseWheelDown
+					} else if final == 'm' {
+						ev.MouseKind = MouseRelease
+					} else if (btn & 32) != 0 {
+						ev.MouseKind = MouseDrag
+					} else if base == 0 {
+						ev.MouseKind = MousePress
+					} else {
+						ev.Kind = EvNone
+					}
+					return ev, i
+				}
+				return ev, i
+			}
+
+			// General CSI parameters: \x1b [ p0 ; p1 final
+			var params [4]u32
+			pi := usize(0)
+			i := usize(2)
+			var final byte = 0
+			for step := usize(0); step < 24 && i < n; step++ {
+				c := buf[i]
+				i++
+				if c >= '0' && c <= '9' {
+					if pi < 4 {
+						params[pi] = params[pi]*10 + u32(c-'0')
+					}
+				} else if c == ';' {
+					pi++
+				} else if c >= 0x40 && c <= 0x7E {
+					final = c
+					break
+				} else {
+					break
+				}
+			}
+			if final == 0 {
+				ev.Kind = EvKey
+				ev.Key = KeyEsc
+				return ev, 1
+			}
+			// Shift+Tab: \x1b[Z
+			if final == 'Z' {
+				ev.Kind = EvKey
+				ev.Key = KeyTab
+				ev.Mods = ModShift
+				return ev, i
+			}
+			// Arrow / Home / End with optional modifier (e.g. \x1b[1;2C = Shift+Right)
+			ck := parseCSIKey(final)
+			if ck != KeyNone {
+				ev.Kind = EvKey
+				ev.Key = ck
+				if pi >= 1 {
+					ev.Mods = decodeXtermMods(params[1])
+				}
+				return ev, i
+			}
+			// Tilde sequences: \x1b[3~ (Delete), \x1b[5~ (PgUp), \x1b[6~ (PgDn), \x1b[200~ / 201~ (Paste)
+			if final == '~' {
+				p0 := params[0]
+				if p0 == 200 {
+					ev.Kind = EvPasteStart
+					return ev, i
+				}
+				if p0 == 201 {
+					ev.Kind = EvPasteEnd
+					return ev, i
+				}
+				ev.Kind = EvKey
+				if pi >= 1 {
+					ev.Mods = decodeXtermMods(params[1])
+				}
+				if p0 == 1 || p0 == 7 {
+					ev.Key = KeyHome
+				} else if p0 == 2 {
+					ev.Key = KeyInsert
+				} else if p0 == 3 {
+					ev.Key = KeyDelete
+				} else if p0 == 4 || p0 == 8 {
+					ev.Key = KeyEnd
+				} else if p0 == 5 {
+					ev.Key = KeyPageUp
+				} else if p0 == 6 {
+					ev.Key = KeyPageDown
+				} else {
+					ev.Kind = EvNone
+				}
+				return ev, i
+			}
+			// Kitty / CSI-u modified keys (\x1b[<code>;<mod>u)
+			if final == 'u' {
+				code := params[0]
+				mods := u8(0)
+				if pi >= 1 {
+					mods = decodeXtermMods(params[1])
+				}
+				ev.Kind = EvKey
+				ev.Mods = mods
+				if code == 13 {
+					ev.Key = KeyEnter
+				} else if code == 9 {
+					ev.Key = KeyTab
+				} else if code == 127 || code == 8 {
+					ev.Key = KeyBackspace
+				} else if code == 27 {
+					ev.Key = KeyEsc
+				} else if code >= 'a' && code <= 'z' && (mods&(ModCtrl|ModAlt)) != 0 {
+					ev.Key = u16(code)
+				} else if code >= 'A' && code <= 'Z' && (mods&(ModCtrl|ModAlt)) != 0 {
+					ev.Key = u16(code + 32)
+					ev.Mods |= ModShift
+				} else if code >= 32 && code < 127 {
+					ev.Kind = EvChar
+					ev.Text[0] = byte(code)
+					ev.TextLen = 1
+				} else {
+					ev.Kind = EvNone
+				}
+				return ev, i
+			}
+			return ev, i
+		}
+		// Alt + ASCII letter
+		if b1 >= 32 && b1 < 127 {
+			ev.Kind = EvKey
+			ev.Mods = ModAlt
+			if b1 >= 'A' && b1 <= 'Z' {
+				ev.Key = u16(b1 + 32)
+				ev.Mods |= ModShift
+			} else {
+				ev.Key = u16(b1)
+			}
+			return ev, 2
+		}
+		ev.Kind = EvKey
+		ev.Key = KeyEsc
+		return ev, 1
+	}
+
+	// Control bytes
+	if b0 == '\r' || b0 == '\n' {
+		ev.Kind = EvKey
+		ev.Key = KeyEnter
+		return ev, 1
+	}
+	if b0 == '\t' {
+		ev.Kind = EvKey
+		ev.Key = KeyTab
+		return ev, 1
+	}
+	if b0 == 127 {
+		ev.Kind = EvKey
+		ev.Key = KeyBackspace
+		return ev, 1
+	}
+	if b0 == 8 {
+		// Ctrl+H / Backspace
+		ev.Kind = EvKey
+		ev.Key = KeyBackspace
+		return ev, 1
+	}
+	if b0 >= 1 && b0 <= 26 {
+		ev.Kind = EvKey
+		ev.Key = u16('a' + (b0 - 1))
+		ev.Mods = ModCtrl
+		return ev, 1
+	}
+
+	// Printable ASCII or multi-byte UTF-8
+	if b0 >= 32 {
+		cl := utf8Len(b0)
+		if cl > n {
+			cl = n
+		}
+		if cl > 4 {
+			cl = 4
+		}
+		ev.Kind = EvChar
+		ev.TextLen = u8(cl)
+		for k := usize(0); k < cl; k++ {
+			ev.Text[k] = buf[k]
+		}
+		return ev, cl
+	}
+
+	return ev, 1
+}

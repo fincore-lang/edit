@@ -1,0 +1,449 @@
+// Package syntax implements a 100% pure, Layer-2 Total, zero-allocation
+// incremental syntax highlighter with multi-line comment state tracking.
+package syntax pure
+
+const (
+	LangPlain    u8 = 0
+	LangFinCore  u8 = 1
+	LangC        u8 = 2
+	LangGo       u8 = 3
+	LangRust     u8 = 4
+	LangPython   u8 = 5
+	LangJSON     u8 = 6
+	LangMarkdown u8 = 7
+	LangShell    u8 = 8
+
+	TokNormal  u8 = 0
+	TokComment u8 = 1
+	TokKeyword u8 = 2
+	TokType    u8 = 3
+	TokString  u8 = 4
+	TokNumber  u8 = 5
+	TokOp      u8 = 6
+	TokMacro   u8 = 7
+	TokHeading u8 = 8
+)
+
+func endsWith(path const []byte, suffix string) bool {
+	s := strView(suffix)
+	if len(path) < len(s) {
+		return false
+	}
+	off := len(path) - len(s)
+	for i := usize(0); i < len(s); i++ {
+		if path[off+i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func DetectLang(path const []byte) u8 {
+	if endsWith(path, ".fc") {
+		return LangFinCore
+	}
+	if endsWith(path, ".c") || endsWith(path, ".h") || endsWith(path, ".cpp") || endsWith(path, ".hpp") || endsWith(path, ".cc") {
+		return LangC
+	}
+	if endsWith(path, ".go") {
+		return LangGo
+	}
+	if endsWith(path, ".rs") {
+		return LangRust
+	}
+	if endsWith(path, ".py") {
+		return LangPython
+	}
+	if endsWith(path, ".json") {
+		return LangJSON
+	}
+	if endsWith(path, ".md") || endsWith(path, ".markdown") {
+		return LangMarkdown
+	}
+	if endsWith(path, ".sh") || endsWith(path, ".bash") || endsWith(path, ".zsh") || endsWith(path, "Makefile") {
+		return LangShell
+	}
+	return LangPlain
+}
+
+func LangName(lang u8) string {
+	if lang == LangFinCore {
+		return "FinCore"
+	}
+	if lang == LangC {
+		return "C/C++"
+	}
+	if lang == LangGo {
+		return "Go"
+	}
+	if lang == LangRust {
+		return "Rust"
+	}
+	if lang == LangPython {
+		return "Python"
+	}
+	if lang == LangJSON {
+		return "JSON"
+	}
+	if lang == LangMarkdown {
+		return "Markdown"
+	}
+	if lang == LangShell {
+		return "Shell"
+	}
+	return "Plain"
+}
+
+func isIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isIdentCont(b byte) bool {
+	return isIdentStart(b) || (b >= '0' && b <= '9')
+}
+
+func isDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isHex(b byte) bool {
+	return isDigit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func eqWord(w const []byte, lit string) bool {
+	s := strView(lit)
+	if len(w) != len(s) {
+		return false
+	}
+	for i := usize(0); i < len(s); i++ {
+		if w[i] != s[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyWord(lang u8, w const []byte) u8 {
+	if lang == LangFinCore {
+		if eqWord(w, "package") || eqWord(w, "import") || eqWord(w, "func") || eqWord(w, "driver") ||
+			eqWord(w, "type") || eqWord(w, "struct") || eqWord(w, "enum") || eqWord(w, "trait") ||
+			eqWord(w, "effect") || eqWord(w, "handle") || eqWord(w, "resume") || eqWord(w, "with") ||
+			eqWord(w, "pure") || eqWord(w, "scoped") || eqWord(w, "linear") || eqWord(w, "const") ||
+			eqWord(w, "var") || eqWord(w, "if") || eqWord(w, "else") || eqWord(w, "for") ||
+			eqWord(w, "range") || eqWord(w, "match") || eqWord(w, "select") || eqWord(w, "case") ||
+			eqWord(w, "default") || eqWord(w, "return") || eqWord(w, "break") || eqWord(w, "continue") ||
+			eqWord(w, "defer") || eqWord(w, "scope") || eqWord(w, "unsafe") || eqWord(w, "extern") ||
+			eqWord(w, "export") || eqWord(w, "on") || eqWord(w, "where") || eqWord(w, "decreases") ||
+			eqWord(w, "comptime") || eqWord(w, "datalog") || eqWord(w, "flow") || eqWord(w, "using") ||
+			eqWord(w, "query") || eqWord(w, "true") || eqWord(w, "false") || eqWord(w, "nil") {
+			return TokKeyword
+		}
+		if eqWord(w, "u8") || eqWord(w, "u16") || eqWord(w, "u32") || eqWord(w, "u64") ||
+			eqWord(w, "i8") || eqWord(w, "i16") || eqWord(w, "i32") || eqWord(w, "i64") ||
+			eqWord(w, "f32") || eqWord(w, "f64") || eqWord(w, "usize") || eqWord(w, "isize") ||
+			eqWord(w, "bool") || eqWord(w, "byte") || eqWord(w, "string") || eqWord(w, "error") ||
+			eqWord(w, "any") || eqWord(w, "Stdio") || eqWord(w, "FS") || eqWord(w, "Env") ||
+			eqWord(w, "Net") || eqWord(w, "Clock") || eqWord(w, "Signals") || eqWord(w, "Syscall") ||
+			eqWord(w, "Mem") || eqWord(w, "Div") || eqWord(w, "Unsafe") || eqWord(w, "Exec") {
+			return TokType
+		}
+		return TokNormal
+	}
+	if lang == LangC {
+		if eqWord(w, "if") || eqWord(w, "else") || eqWord(w, "for") || eqWord(w, "while") ||
+			eqWord(w, "do") || eqWord(w, "switch") || eqWord(w, "case") || eqWord(w, "default") ||
+			eqWord(w, "return") || eqWord(w, "break") || eqWord(w, "continue") || eqWord(w, "goto") ||
+			eqWord(w, "struct") || eqWord(w, "union") || eqWord(w, "enum") || eqWord(w, "typedef") ||
+			eqWord(w, "static") || eqWord(w, "extern") || eqWord(w, "const") || eqWord(w, "volatile") ||
+			eqWord(w, "inline") || eqWord(w, "sizeof") || eqWord(w, "class") || eqWord(w, "namespace") ||
+			eqWord(w, "template") || eqWord(w, "auto") || eqWord(w, "true") || eqWord(w, "false") ||
+			eqWord(w, "NULL") || eqWord(w, "nullptr") {
+			return TokKeyword
+		}
+		if eqWord(w, "void") || eqWord(w, "char") || eqWord(w, "short") || eqWord(w, "int") ||
+			eqWord(w, "long") || eqWord(w, "float") || eqWord(w, "double") || eqWord(w, "unsigned") ||
+			eqWord(w, "signed") || eqWord(w, "bool") || eqWord(w, "size_t") || eqWord(w, "ssize_t") ||
+			eqWord(w, "uint8_t") || eqWord(w, "uint16_t") || eqWord(w, "uint32_t") || eqWord(w, "uint64_t") ||
+			eqWord(w, "int8_t") || eqWord(w, "int16_t") || eqWord(w, "int32_t") || eqWord(w, "int64_t") {
+			return TokType
+		}
+		return TokNormal
+	}
+	if lang == LangGo {
+		if eqWord(w, "package") || eqWord(w, "import") || eqWord(w, "func") || eqWord(w, "type") ||
+			eqWord(w, "struct") || eqWord(w, "interface") || eqWord(w, "map") || eqWord(w, "chan") ||
+			eqWord(w, "var") || eqWord(w, "const") || eqWord(w, "if") || eqWord(w, "else") ||
+			eqWord(w, "for") || eqWord(w, "range") || eqWord(w, "switch") || eqWord(w, "case") ||
+			eqWord(w, "default") || eqWord(w, "select") || eqWord(w, "return") || eqWord(w, "break") ||
+			eqWord(w, "continue") || eqWord(w, "defer") || eqWord(w, "go") || eqWord(w, "true") ||
+			eqWord(w, "false") || eqWord(w, "nil") {
+			return TokKeyword
+		}
+		if eqWord(w, "int") || eqWord(w, "int64") || eqWord(w, "int32") || eqWord(w, "uint") ||
+			eqWord(w, "uint64") || eqWord(w, "uint32") || eqWord(w, "byte") || eqWord(w, "rune") ||
+			eqWord(w, "bool") || eqWord(w, "string") || eqWord(w, "error") || eqWord(w, "float64") ||
+			eqWord(w, "float32") || eqWord(w, "any") {
+			return TokType
+		}
+		return TokNormal
+	}
+	if lang == LangRust {
+		if eqWord(w, "fn") || eqWord(w, "let") || eqWord(w, "mut") || eqWord(w, "pub") ||
+			eqWord(w, "struct") || eqWord(w, "enum") || eqWord(w, "trait") || eqWord(w, "impl") ||
+			eqWord(w, "use") || eqWord(w, "mod") || eqWord(w, "if") || eqWord(w, "else") ||
+			eqWord(w, "match") || eqWord(w, "for") || eqWord(w, "in") || eqWord(w, "while") ||
+			eqWord(w, "loop") || eqWord(w, "return") || eqWord(w, "break") || eqWord(w, "continue") ||
+			eqWord(w, "unsafe") || eqWord(w, "const") || eqWord(w, "static") || eqWord(w, "where") ||
+			eqWord(w, "async") || eqWord(w, "await") || eqWord(w, "true") || eqWord(w, "false") ||
+			eqWord(w, "self") || eqWord(w, "Self") {
+			return TokKeyword
+		}
+		if eqWord(w, "u8") || eqWord(w, "u16") || eqWord(w, "u32") || eqWord(w, "u64") ||
+			eqWord(w, "i8") || eqWord(w, "i16") || eqWord(w, "i32") || eqWord(w, "i64") ||
+			eqWord(w, "f32") || eqWord(w, "f64") || eqWord(w, "usize") || eqWord(w, "isize") ||
+			eqWord(w, "bool") || eqWord(w, "char") || eqWord(w, "str") || eqWord(w, "String") ||
+			eqWord(w, "Vec") || eqWord(w, "Option") || eqWord(w, "Result") {
+			return TokType
+		}
+		return TokNormal
+	}
+	if lang == LangPython {
+		if eqWord(w, "def") || eqWord(w, "class") || eqWord(w, "import") || eqWord(w, "from") ||
+			eqWord(w, "as") || eqWord(w, "if") || eqWord(w, "elif") || eqWord(w, "else") ||
+			eqWord(w, "for") || eqWord(w, "in") || eqWord(w, "while") || eqWord(w, "return") ||
+			eqWord(w, "yield") || eqWord(w, "break") || eqWord(w, "continue") || eqWord(w, "pass") ||
+			eqWord(w, "try") || eqWord(w, "except") || eqWord(w, "finally") || eqWord(w, "with") ||
+			eqWord(w, "lambda") || eqWord(w, "and") || eqWord(w, "or") || eqWord(w, "not") ||
+			eqWord(w, "is") || eqWord(w, "async") || eqWord(w, "await") || eqWord(w, "True") ||
+			eqWord(w, "False") || eqWord(w, "None") {
+			return TokKeyword
+		}
+		if eqWord(w, "int") || eqWord(w, "float") || eqWord(w, "str") || eqWord(w, "bool") ||
+			eqWord(w, "list") || eqWord(w, "dict") || eqWord(w, "set") || eqWord(w, "tuple") ||
+			eqWord(w, "bytes") {
+			return TokType
+		}
+		return TokNormal
+	}
+	if lang == LangJSON {
+		if eqWord(w, "true") || eqWord(w, "false") || eqWord(w, "null") {
+			return TokKeyword
+		}
+		return TokNormal
+	}
+	if lang == LangShell {
+		if eqWord(w, "if") || eqWord(w, "then") || eqWord(w, "else") || eqWord(w, "elif") ||
+			eqWord(w, "fi") || eqWord(w, "for") || eqWord(w, "in") || eqWord(w, "do") ||
+			eqWord(w, "done") || eqWord(w, "while") || eqWord(w, "case") || eqWord(w, "esac") ||
+			eqWord(w, "function") || eqWord(w, "export") || eqWord(w, "local") || eqWord(w, "set") ||
+			eqWord(w, "return") || eqWord(w, "exit") || eqWord(w, "echo") || eqWord(w, "true") ||
+			eqWord(w, "false") {
+			return TokKeyword
+		}
+		return TokNormal
+	}
+	return TokNormal
+}
+
+func fillTok(out []u8, start usize, end usize, tok u8) {
+	if end > len(out) {
+		end = len(out)
+	}
+	for i := start; i < end; i++ {
+		out[i] = tok
+	}
+}
+
+// HighlightLine fills `out[0..len(line))` with token kinds and returns the
+// updated multi-line block comment state for the following line.
+func HighlightLine(lang u8, line const []byte, inComment bool, out []u8) bool {
+	n := len(line)
+	if n > len(out) {
+		n = len(out)
+	}
+	for i := usize(0); i < n; i++ {
+		out[i] = TokNormal
+	}
+	if lang == LangPlain || n == 0 {
+		return false
+	}
+	if lang == LangMarkdown {
+		if line[0] == '#' {
+			fillTok(out, 0, n, TokHeading)
+			return false
+		}
+		if n >= 3 && line[0] == '`' && line[1] == '`' && line[2] == '`' {
+			fillTok(out, 0, n, TokMacro)
+			return !inComment
+		}
+		if inComment {
+			fillTok(out, 0, n, TokString)
+			return true
+		}
+		i := usize(0)
+		for step := usize(0); step < n && i < n; step++ {
+			if line[i] == '`' {
+				s := i
+				i++
+				for s2 := usize(0); s2 < n && i < n; s2++ {
+					if line[i] == '`' {
+						break
+					}
+					i++
+				}
+				if i < n {
+					i++
+				}
+				fillTok(out, s, i, TokString)
+			} else {
+				i++
+			}
+		}
+		return false
+	}
+
+	hasSlashComments := lang == LangFinCore || lang == LangC || lang == LangGo || lang == LangRust
+	hasHashComments := lang == LangPython || lang == LangShell
+	inBlk := inComment
+
+	i := usize(0)
+	for step := usize(0); step < n && i < n; step++ {
+		b := line[i]
+
+		if inBlk {
+			s := i
+			for s2 := usize(0); s2 < n && i < n; s2++ {
+				if i+1 < n && line[i] == '*' && line[i+1] == '/' {
+					i += 2
+					inBlk = false
+					break
+				}
+				i++
+			}
+			fillTok(out, s, i, TokComment)
+			continue
+		}
+
+		// C preprocessor directive
+		if lang == LangC && b == '#' {
+			s := i
+			for s2 := usize(0); s2 < n && i < n; s2++ {
+				if line[i] == ' ' || line[i] == '\t' {
+					break
+				}
+				i++
+			}
+			fillTok(out, s, i, TokMacro)
+			continue
+		}
+
+		// Line comments
+		if hasSlashComments && i+1 < n && b == '/' && line[i+1] == '/' {
+			fillTok(out, i, n, TokComment)
+			break
+		}
+		if hasHashComments && b == '#' {
+			fillTok(out, i, n, TokComment)
+			break
+		}
+
+		// Block comment start
+		if hasSlashComments && i+1 < n && b == '/' && line[i+1] == '*' {
+			s := i
+			i += 2
+			inBlk = true
+			for s2 := usize(0); s2 < n && i < n; s2++ {
+				if i+1 < n && line[i] == '*' && line[i+1] == '/' {
+					i += 2
+					inBlk = false
+					break
+				}
+				i++
+			}
+			fillTok(out, s, i, TokComment)
+			continue
+		}
+
+		// Strings & char literals
+		if b == '"' || (b == '\'' && lang != LangJSON) || (b == '`' && (lang == LangGo || lang == LangFinCore)) {
+			q := b
+			s := i
+			i++
+			for s2 := usize(0); s2 < n && i < n; s2++ {
+				c := line[i]
+				if c == '\\' && q != '`' && i+1 < n {
+					i += 2
+					continue
+				}
+				i++
+				if c == q {
+					break
+				}
+			}
+			// JSON object key ("key":) gets TokType color for crisp readability
+			tok := TokString
+			if lang == LangJSON && q == '"' {
+				j := i
+				for s3 := usize(0); s3 < n && j < n; s3++ {
+					if line[j] != ' ' && line[j] != '\t' {
+						break
+					}
+					j++
+				}
+				if j < n && line[j] == ':' {
+					tok = TokType
+				}
+			}
+			fillTok(out, s, i, tok)
+			continue
+		}
+
+		// Numbers (decimal, hex, binary, float, underscores)
+		if isDigit(b) {
+			s := i
+			i++
+			if b == '0' && i < n && (line[i] == 'x' || line[i] == 'X') {
+				i++
+				for s2 := usize(0); s2 < n && i < n; s2++ {
+					if !isHex(line[i]) && line[i] != '_' {
+						break
+					}
+					i++
+				}
+			} else {
+				for s2 := usize(0); s2 < n && i < n; s2++ {
+					if !isDigit(line[i]) && line[i] != '_' && line[i] != '.' {
+						break
+					}
+					i++
+				}
+			}
+			fillTok(out, s, i, TokNumber)
+			continue
+		}
+
+		// Identifiers / keywords / types
+		if isIdentStart(b) {
+			s := i
+			i++
+			for s2 := usize(0); s2 < n && i < n; s2++ {
+				if !isIdentCont(line[i]) {
+					break
+				}
+				i++
+			}
+			tok := classifyWord(lang, line[s:i])
+			fillTok(out, s, i, tok)
+			continue
+		}
+
+		// Operators & punctuation
+		if b == ':' || b == '=' || b == '+' || b == '-' || b == '*' || b == '/' ||
+			b == '%' || b == '&' || b == '|' || b == '^' || b == '!' || b == '<' ||
+			b == '>' || b == '?' {
+			out[i] = TokOp
+		}
+		i++
+	}
+	return inBlk
+}

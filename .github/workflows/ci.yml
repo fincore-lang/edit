@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout FinCore compiler
+        uses: actions/checkout@v4
+        with:
+          repository: fincore-lang/fincore
+          path: .fincore
+      - name: Build FinCore compiler (self-hosted seed)
+        run: |
+          make -C .fincore finc
+          echo "$GITHUB_WORKSPACE/.fincore/bin" >> "$GITHUB_PATH"
+      - name: Check, test, and build static binary
+        run: |
+          set -euo pipefail
+          finc version
+          finc check --deny-warnings ./buffer
+          finc check --deny-warnings ./syntax
+          finc check --deny-warnings ./input
+          finc check --deny-warnings ./render
+          finc check --deny-warnings .
+          finc test -v ./buffer
+          finc test -v ./syntax
+          finc test -v ./input
+          finc test -v .
+          finc build --deny-warnings -o /tmp/edit .
+          /tmp/edit --version
+          /tmp/edit --help
+          python3 -c '
+          import os, pty, select, subprocess, time
+          target = "/tmp/ci_pty_test.fc"
+          master, slave = pty.openpty()
+          proc = subprocess.Popen(["/tmp/edit", target], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+          os.close(slave)
+          time.sleep(0.15)
+          os.write(master, b"func ci() {\rreturn 1\x13\x11")
+          out = b""
+          deadline = time.time() + 3.0
+          while time.time() < deadline:
+              r, _, _ = select.select([master], [], [], 0.1)
+              if r:
+                  try:
+                      chunk = os.read(master, 65536)
+                      if not chunk:
+                          break
+                      out += chunk
+                  except OSError:
+                      break
+              if proc.poll() is not None:
+                  break
+          rc = proc.wait(timeout=2)
+          os.close(master)
+          assert rc == 0 and b"\x1b[?1049h" in out and b"\x1b[?1049l" in out
+          assert open(target, "rb").read() == b"func ci() {\n    return 1"
+          print("CI PTY smoke test passed!")
+          '

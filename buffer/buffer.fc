@@ -1,0 +1,932 @@
+// Package buffer implements a 100% pure, Layer-2 Total, zero-allocation text
+// buffer with UTF-8 navigation, incremental line indexing, coalesced Undo/Redo
+// history, bracket matching, and forward/backward search.
+//
+// All backing storage is caller-owned slices (stack arrays in unit tests, or a
+// boot-time `Mem.Reserve` slab in the editor binary) — zero GC, zero libc.
+package buffer pure
+
+const (
+	MaxUndoOps  usize = 4096
+	UndoKindIns u8    = 1
+	UndoKindDel u8    = 2
+)
+
+// GapBuf stores UTF-8 text in a single caller-owned byte slice with a movable
+// gap [gapStart, gapEnd). Inserts and deletes at the cursor are O(1) amortized.
+type GapBuf struct {
+	data     []byte
+	gapStart usize
+	gapEnd   usize
+	version  u64
+}
+
+func NewGapBuf(backing []byte) GapBuf {
+	return GapBuf{
+		data:     backing,
+		gapStart: 0,
+		gapEnd:   len(backing),
+		version:  0,
+	}
+}
+
+func (g *GapBuf) Reset() {
+	g.gapStart = 0
+	g.gapEnd = len(g.data)
+	g.version++
+}
+
+func (g *GapBuf) Cap() usize {
+	return len(g.data)
+}
+
+func (g *GapBuf) Len() usize {
+	return len(g.data) - (g.gapEnd - g.gapStart)
+}
+
+func (g *GapBuf) GapLen() usize {
+	return g.gapEnd - g.gapStart
+}
+
+func (g *GapBuf) Version() u64 {
+	return g.version
+}
+
+func (g *GapBuf) ByteAt(pos usize) byte {
+	if pos < g.gapStart {
+		return g.data[pos]
+	}
+	idx := pos + (g.gapEnd - g.gapStart)
+	if idx < len(g.data) {
+		return g.data[idx]
+	}
+	return 0
+}
+
+func (g *GapBuf) MoveGap(pos usize) {
+	n := g.Len()
+	if pos > n {
+		pos = n
+	}
+	if pos == g.gapStart {
+		return
+	}
+	if pos < g.gapStart {
+		count := g.gapStart - pos
+		for i := usize(0); i < count; i++ {
+			g.gapStart--
+			g.gapEnd--
+			g.data[g.gapEnd] = g.data[g.gapStart]
+		}
+	} else {
+		count := pos - g.gapStart
+		for i := usize(0); i < count; i++ {
+			g.data[g.gapStart] = g.data[g.gapEnd]
+			g.gapStart++
+			g.gapEnd++
+		}
+	}
+}
+
+func (g *GapBuf) Load(src const []byte) bool {
+	if len(src) > len(g.data) {
+		return false
+	}
+	for i := usize(0); i < len(src); i++ {
+		g.data[i] = src[i]
+	}
+	g.gapStart = len(src)
+	g.gapEnd = len(g.data)
+	g.version++
+	return true
+}
+
+// AdoptPrefix marks backing[0..n) as already populated (zero-copy file load).
+func (g *GapBuf) AdoptPrefix(n usize) {
+	if n > len(g.data) {
+		n = len(g.data)
+	}
+	g.gapStart = n
+	g.gapEnd = len(g.data)
+	g.version++
+}
+
+func (g *GapBuf) Insert(pos usize, src const []byte) bool {
+	if len(src) == 0 {
+		return true
+	}
+	if len(src) > g.GapLen() {
+		return false
+	}
+	g.MoveGap(pos)
+	for i := usize(0); i < len(src); i++ {
+		g.data[g.gapStart] = src[i]
+		g.gapStart++
+	}
+	g.version++
+	return true
+}
+
+func (g *GapBuf) InsertByte(pos usize, b byte) bool {
+	if g.GapLen() == 0 {
+		return false
+	}
+	g.MoveGap(pos)
+	g.data[g.gapStart] = b
+	g.gapStart++
+	g.version++
+	return true
+}
+
+func (g *GapBuf) Delete(pos usize, count usize) usize {
+	n := g.Len()
+	if pos >= n || count == 0 {
+		return 0
+	}
+	if pos+count > n {
+		count = n - pos
+	}
+	g.MoveGap(pos)
+	g.gapEnd += count
+	g.version++
+	return count
+}
+
+// CopyRange copies [pos, pos+count) into dst and returns bytes copied.
+func (g *GapBuf) CopyRange(pos usize, count usize, dst []byte) usize {
+	n := g.Len()
+	if pos >= n || count == 0 || len(dst) == 0 {
+		return 0
+	}
+	if pos+count > n {
+		count = n - pos
+	}
+	if count > len(dst) {
+		count = len(dst)
+	}
+	for i := usize(0); i < count; i++ {
+		dst[i] = g.ByteAt(pos + i)
+	}
+	return count
+}
+
+// FirstHalf returns the contiguous prefix before the gap (zero-copy save).
+func (g *GapBuf) FirstHalf() const []byte {
+	return g.data[:g.gapStart]
+}
+
+// SecondHalf returns the contiguous suffix after the gap (zero-copy save).
+func (g *GapBuf) SecondHalf() const []byte {
+	return g.data[g.gapEnd:]
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 helpers (supports ASCII, Cyrillic/Bulgarian, European, CJK, emoji)
+
+func IsUTF8Cont(b byte) bool {
+	return (b & 0xC0) == 0x80
+}
+
+func UTF8CharLen(lead byte) usize {
+	if lead < 0x80 {
+		return 1
+	}
+	if (lead & 0xE0) == 0xC0 {
+		return 2
+	}
+	if (lead & 0xF0) == 0xE0 {
+		return 3
+	}
+	if (lead & 0xF8) == 0xF0 {
+		return 4
+	}
+	return 1
+}
+
+// UTF8DecodeAt decodes one Unicode codepoint at pos, returning (cp, byteLen).
+func (g *GapBuf) UTF8DecodeAt(pos usize) (u32, usize) {
+	n := g.Len()
+	if pos >= n {
+		return 0, 0
+	}
+	b0 := g.ByteAt(pos)
+	if b0 < 0x80 {
+		return u32(b0), 1
+	}
+	cl := UTF8CharLen(b0)
+	if pos+cl > n {
+		return u32(b0), 1
+	}
+	if cl == 2 {
+		b1 := g.ByteAt(pos + 1)
+		if !IsUTF8Cont(b1) {
+			return u32(b0), 1
+		}
+		return (u32(b0&0x1F) << 6) | u32(b1&0x3F), 2
+	}
+	if cl == 3 {
+		b1 := g.ByteAt(pos + 1)
+		b2 := g.ByteAt(pos + 2)
+		if !IsUTF8Cont(b1) || !IsUTF8Cont(b2) {
+			return u32(b0), 1
+		}
+		return (u32(b0&0x0F) << 12) | (u32(b1&0x3F) << 6) | u32(b2&0x3F), 3
+	}
+	b1 := g.ByteAt(pos + 1)
+	b2 := g.ByteAt(pos + 2)
+	b3 := g.ByteAt(pos + 3)
+	if !IsUTF8Cont(b1) || !IsUTF8Cont(b2) || !IsUTF8Cont(b3) {
+		return u32(b0), 1
+	}
+	return (u32(b0&0x07) << 18) | (u32(b1&0x3F) << 12) | (u32(b2&0x3F) << 6) | u32(b3&0x3F), 4
+}
+
+// RuneWidth returns terminal cell display width (0, 1, or 2) for a codepoint.
+func RuneWidth(cp u32) usize {
+	if cp == 0 {
+		return 0
+	}
+	if cp < 0x20 || (cp >= 0x7F && cp < 0xA0) {
+		return 1
+	}
+	// Combining diacritical marks
+	if (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0x20D0 && cp <= 0x20FF) {
+		return 0
+	}
+	// East Asian Wide / Fullwidth + common Emoji blocks
+	if (cp >= 0x1100 && cp <= 0x115F) ||
+		(cp >= 0x2E80 && cp <= 0xA4CF) ||
+		(cp >= 0xAC00 && cp <= 0xD7A3) ||
+		(cp >= 0xF900 && cp <= 0xFAFF) ||
+		(cp >= 0xFE10 && cp <= 0xFE6F) ||
+		(cp >= 0xFF00 && cp <= 0xFF60) ||
+		(cp >= 0xFFE0 && cp <= 0xFFE6) ||
+		(cp >= 0x1F300 && cp <= 0x1FAFF) {
+		return 2
+	}
+	return 1
+}
+
+// PrevChar steps backward by one UTF-8 character from pos.
+func (g *GapBuf) PrevChar(pos usize) usize {
+	if pos == 0 {
+		return 0
+	}
+	p := pos - 1
+	steps := usize(0)
+	for p > 0 && steps < 3 && IsUTF8Cont(g.ByteAt(p)) {
+		p--
+		steps++
+	}
+	return p
+}
+
+// NextChar steps forward by one UTF-8 character from pos.
+func (g *GapBuf) NextChar(pos usize) usize {
+	n := g.Len()
+	if pos >= n {
+		return n
+	}
+	_, cl := g.UTF8DecodeAt(pos)
+	if cl == 0 {
+		return pos + 1
+	}
+	if pos+cl > n {
+		return n
+	}
+	return pos + cl
+}
+
+func IsWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+		(b >= '0' && b <= '9') || b == '_' || b >= 0x80
+}
+
+func (g *GapBuf) PrevWord(pos usize) usize {
+	p := pos
+	for step := usize(0); step < pos && p > 0; step++ {
+		if IsWordByte(g.ByteAt(g.PrevChar(p))) {
+			break
+		}
+		p = g.PrevChar(p)
+	}
+	for step := usize(0); step < pos && p > 0; step++ {
+		if !IsWordByte(g.ByteAt(g.PrevChar(p))) {
+			break
+		}
+		p = g.PrevChar(p)
+	}
+	return p
+}
+
+func (g *GapBuf) NextWord(pos usize) usize {
+	n := g.Len()
+	p := pos
+	for step := usize(0); step < n && p < n; step++ {
+		if !IsWordByte(g.ByteAt(p)) {
+			break
+		}
+		p = g.NextChar(p)
+	}
+	for step := usize(0); step < n && p < n; step++ {
+		if IsWordByte(g.ByteAt(p)) {
+			break
+		}
+		p = g.NextChar(p)
+	}
+	return p
+}
+
+// ---------------------------------------------------------------------------
+// LineIndex: fast line-offset table over caller-owned []u32
+
+type LineIndex struct {
+	starts  []u32
+	count   usize
+	version u64
+	valid   bool
+}
+
+func NewLineIndex(backing []u32) LineIndex {
+	return LineIndex{
+		starts:  backing,
+		count:   0,
+		version: 0,
+		valid:   false,
+	}
+}
+
+func (li *LineIndex) Sync(g *GapBuf) {
+	if li.valid && li.version == g.version {
+		return
+	}
+	li.count = 0
+	if len(li.starts) == 0 {
+		li.version = g.version
+		li.valid = true
+		return
+	}
+	li.starts[0] = 0
+	li.count = 1
+	n := g.Len()
+	for i := usize(0); i < n; i++ {
+		if g.ByteAt(i) == '\n' {
+			if li.count < len(li.starts) {
+				li.starts[li.count] = u32(i + 1)
+				li.count++
+			}
+		}
+	}
+	li.version = g.version
+	li.valid = true
+}
+
+func (li *LineIndex) LineCount() usize {
+	if li.count == 0 {
+		return 1
+	}
+	return li.count
+}
+
+func (li *LineIndex) LineStart(row usize) usize {
+	if row >= li.count {
+		if li.count == 0 {
+			return 0
+		}
+		return usize(li.starts[li.count-1])
+	}
+	return usize(li.starts[row])
+}
+
+// LineEnd returns the byte offset of the newline (or EOF) ending `row` (excluding '\r'/'\n').
+func (li *LineIndex) LineEnd(g *GapBuf, row usize) usize {
+	n := g.Len()
+	var end usize = n
+	if row+1 < li.count {
+		end = usize(li.starts[row+1])
+		if end > 0 && g.ByteAt(end-1) == '\n' {
+			end--
+		}
+	}
+	if end > li.LineStart(row) && g.ByteAt(end-1) == '\r' {
+		end--
+	}
+	return end
+}
+
+// LineRawEnd returns the end including trailing '\n' (for whole-line deletion/duplication).
+func (li *LineIndex) LineRawEnd(g *GapBuf, row usize) usize {
+	if row+1 < li.count {
+		return usize(li.starts[row+1])
+	}
+	return g.Len()
+}
+
+// OffsetToRowCol maps a byte offset to (0-based row, byte col within row) in O(log N).
+func (li *LineIndex) OffsetToRowCol(pos usize) (usize, usize) {
+	if li.count <= 1 {
+		return 0, pos
+	}
+	lo := usize(0)
+	hi := li.count
+	for step := usize(0); step < 64 && lo+1 < hi; step++ {
+		mid := lo + (hi-lo)/2
+		if usize(li.starts[mid]) <= pos {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	start := usize(li.starts[lo])
+	if pos < start {
+		return lo, 0
+	}
+	return lo, pos - start
+}
+
+// DisplayCol computes visual column (with tab expansion & UTF-8 widths) for byte offset `pos`.
+func (li *LineIndex) DisplayCol(g *GapBuf, row usize, pos usize, tabWidth usize) usize {
+	tw := tabWidth
+	if tw == 0 {
+		tw = 4
+	}
+	start := li.LineStart(row)
+	end := li.LineEnd(g, row)
+	if pos > end {
+		pos = end
+	}
+	col := usize(0)
+	p := start
+	maxSteps := pos
+	for step := usize(0); step < maxSteps && p < pos; step++ {
+		b := g.ByteAt(p)
+		if b == '\t' {
+			if tw != 0 {
+				col += tw - (col % tw)
+			}
+			p++
+		} else {
+			cp, cl := g.UTF8DecodeAt(p)
+			if cl == 0 {
+				break
+			}
+			col += RuneWidth(cp)
+			p += cl
+		}
+	}
+	return col
+}
+
+// OffsetForDisplayCol returns the byte offset on `row` closest to visual column `targetCol`.
+func (li *LineIndex) OffsetForDisplayCol(g *GapBuf, row usize, targetCol usize, tabWidth usize) usize {
+	tw := tabWidth
+	if tw == 0 {
+		tw = 4
+	}
+	start := li.LineStart(row)
+	end := li.LineEnd(g, row)
+	col := usize(0)
+	p := start
+	for step := usize(0); step < end && p < end; step++ {
+		b := g.ByteAt(p)
+		var w usize = 1
+		var cl usize = 1
+		if b == '\t' {
+			if tw != 0 {
+				w = tw - (col % tw)
+			}
+		} else {
+			cp, decLen := g.UTF8DecodeAt(p)
+			if decLen == 0 {
+				break
+			}
+			w = RuneWidth(cp)
+			cl = decLen
+		}
+		if col+w > targetCol {
+			if targetCol-col >= (col+w)-targetCol && w > 0 {
+				return p + cl
+			}
+			return p
+		}
+		col += w
+		p += cl
+	}
+	return end
+}
+
+// ---------------------------------------------------------------------------
+// History: lossless Undo / Redo ring with single-char typing coalescing
+
+type UndoOp struct {
+	Kind      u8
+	Pos       u32
+	DataOff   u32
+	DataLen   u32
+	CurBefore u32
+	CurAfter  u32
+	GroupID   u32
+}
+
+type History struct {
+	ops       []UndoOp
+	payload   []byte
+	payUsed   usize
+	count     usize
+	cursor    usize // number of applied ops (cursor == count means at latest)
+	savedAt   usize
+	savedLost bool
+	nextGroup u32
+}
+
+func NewHistory(opSlots []UndoOp, payloadBuf []byte) History {
+	return History{
+		ops:       opSlots,
+		payload:   payloadBuf,
+		payUsed:   0,
+		count:     0,
+		cursor:    0,
+		savedAt:   0,
+		savedLost: false,
+		nextGroup: 1,
+	}
+}
+
+func (h *History) Reset() {
+	h.payUsed = 0
+	h.count = 0
+	h.cursor = 0
+	h.savedAt = 0
+	h.savedLost = false
+	h.nextGroup = 1
+}
+
+func (h *History) MarkSaved() {
+	h.savedAt = h.cursor
+	h.savedLost = false
+}
+
+func (h *History) IsDirty() bool {
+	return h.savedLost || h.cursor != h.savedAt
+}
+
+func (h *History) CanUndo() bool {
+	return h.cursor > 0
+}
+
+func (h *History) CanRedo() bool {
+	return h.cursor < h.count
+}
+
+func (h *History) UndoDepth() usize {
+	return h.cursor
+}
+
+func (h *History) NextGroup() u32 {
+	id := h.nextGroup
+	h.nextGroup++
+	if h.nextGroup == 0 {
+		h.nextGroup = 1
+	}
+	return id
+}
+
+func (h *History) truncateRedo() {
+	if h.cursor < h.count {
+		if h.savedAt > h.cursor {
+			h.savedLost = true
+		}
+		if h.cursor == 0 {
+			h.payUsed = 0
+		} else {
+			last := h.ops[h.cursor-1]
+			h.payUsed = usize(last.DataOff) + usize(last.DataLen)
+		}
+		h.count = h.cursor
+	}
+}
+
+// RecordInsert appends an insert op, coalescing contiguous single-byte typing.
+func (h *History) RecordInsert(pos usize, text const []byte, curBefore usize, curAfter usize, groupID u32, allowCoalesce bool) {
+	if len(text) == 0 || len(h.ops) == 0 {
+		return
+	}
+	h.truncateRedo()
+
+	// Coalesce consecutive single-char non-newline inserts at adjacent position
+	if allowCoalesce && h.cursor > 0 && len(text) <= 4 && text[0] != '\n' && text[0] != ' ' && text[0] != '\t' {
+		prev := &h.ops[h.cursor-1]
+		if prev.Kind == UndoKindIns &&
+			usize(prev.Pos)+usize(prev.DataLen) == pos &&
+			usize(prev.DataOff)+usize(prev.DataLen) == h.payUsed &&
+			h.payUsed+len(text) <= len(h.payload) &&
+			prev.DataLen < 64 &&
+			h.cursor != h.savedAt {
+			for i := usize(0); i < len(text); i++ {
+				h.payload[h.payUsed+i] = text[i]
+			}
+			h.payUsed += len(text)
+			prev.DataLen += u32(len(text))
+			prev.CurAfter = u32(curAfter)
+			return
+		}
+	}
+
+	if h.cursor >= len(h.ops) || h.payUsed+len(text) > len(h.payload) {
+		// Ring full: reset oldest history safely and mark dirty state preserved
+		h.savedLost = true
+		h.payUsed = 0
+		h.count = 0
+		h.cursor = 0
+		if len(text) > len(h.payload) {
+			return
+		}
+	}
+	off := h.payUsed
+	for i := usize(0); i < len(text); i++ {
+		h.payload[off+i] = text[i]
+	}
+	h.payUsed += len(text)
+	h.ops[h.cursor] = UndoOp{
+		Kind:      UndoKindIns,
+		Pos:       u32(pos),
+		DataOff:   u32(off),
+		DataLen:   u32(len(text)),
+		CurBefore: u32(curBefore),
+		CurAfter:  u32(curAfter),
+		GroupID:   groupID,
+	}
+	h.cursor++
+	h.count = h.cursor
+}
+
+// RecordDelete records deleted bytes (copied out of `g` BEFORE calling g.Delete).
+func (h *History) RecordDelete(g *GapBuf, pos usize, count usize, curBefore usize, curAfter usize, groupID u32) {
+	if count == 0 || len(h.ops) == 0 {
+		return
+	}
+	h.truncateRedo()
+	if h.cursor >= len(h.ops) || h.payUsed+count > len(h.payload) {
+		h.savedLost = true
+		h.payUsed = 0
+		h.count = 0
+		h.cursor = 0
+		if count > len(h.payload) {
+			return
+		}
+	}
+	off := h.payUsed
+	copied := g.CopyRange(pos, count, h.payload[off:off+count])
+	if copied == 0 {
+		return
+	}
+	h.payUsed += copied
+	h.ops[h.cursor] = UndoOp{
+		Kind:      UndoKindDel,
+		Pos:       u32(pos),
+		DataOff:   u32(off),
+		DataLen:   u32(copied),
+		CurBefore: u32(curBefore),
+		CurAfter:  u32(curAfter),
+		GroupID:   groupID,
+	}
+	h.cursor++
+	h.count = h.cursor
+}
+
+// Undo reverts the latest undo group and returns (newCursor, ok).
+func (h *History) Undo(g *GapBuf) (usize, bool) {
+	if h.cursor == 0 {
+		return 0, false
+	}
+	gid := h.ops[h.cursor-1].GroupID
+	var outCur usize = 0
+	limit := h.cursor
+	for step := usize(0); step < limit && h.cursor > 0; step++ {
+		op := h.ops[h.cursor-1]
+		if gid != 0 && op.GroupID != gid {
+			break
+		}
+		h.cursor--
+		if op.Kind == UndoKindIns {
+			_ = g.Delete(usize(op.Pos), usize(op.DataLen))
+		} else if op.Kind == UndoKindDel {
+			_ = g.Insert(usize(op.Pos), h.payload[usize(op.DataOff):usize(op.DataOff)+usize(op.DataLen)])
+		}
+		outCur = usize(op.CurBefore)
+		if gid == 0 {
+			break
+		}
+	}
+	return outCur, true
+}
+
+// Redo reapplies the next redo group and returns (newCursor, ok).
+func (h *History) Redo(g *GapBuf) (usize, bool) {
+	if h.cursor >= h.count {
+		return 0, false
+	}
+	gid := h.ops[h.cursor].GroupID
+	var outCur usize = 0
+	limit := h.count - h.cursor
+	for step := usize(0); step < limit && h.cursor < h.count; step++ {
+		op := h.ops[h.cursor]
+		if gid != 0 && op.GroupID != gid {
+			break
+		}
+		h.cursor++
+		if op.Kind == UndoKindIns {
+			_ = g.Insert(usize(op.Pos), h.payload[usize(op.DataOff):usize(op.DataOff)+usize(op.DataLen)])
+		} else if op.Kind == UndoKindDel {
+			_ = g.Delete(usize(op.Pos), usize(op.DataLen))
+		}
+		outCur = usize(op.CurAfter)
+		if gid == 0 {
+			break
+		}
+	}
+	return outCur, true
+}
+
+// ---------------------------------------------------------------------------
+// Search & Bracket Matching
+
+func lowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + 32
+	}
+	return b
+}
+
+func (g *GapBuf) matchAt(pos usize, needle const []byte, caseSensitive bool) bool {
+	if pos+len(needle) > g.Len() {
+		return false
+	}
+	for i := usize(0); i < len(needle); i++ {
+		a := g.ByteAt(pos + i)
+		b := needle[i]
+		if !caseSensitive {
+			a = lowerASCII(a)
+			b = lowerASCII(b)
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
+// FindNext searches forward from `from` (wrapping around once) and returns (matchPos, found).
+func (g *GapBuf) FindNext(needle const []byte, from usize, caseSensitive bool) (usize, bool) {
+	n := g.Len()
+	m := len(needle)
+	if m == 0 || m > n {
+		return 0, false
+	}
+	limit := n - m + 1
+	if from > limit {
+		from = 0
+	}
+	for p := from; p < limit; p++ {
+		if g.matchAt(p, needle, caseSensitive) {
+			return p, true
+		}
+	}
+	for p := usize(0); p < from && p < limit; p++ {
+		if g.matchAt(p, needle, caseSensitive) {
+			return p, true
+		}
+	}
+	return 0, false
+}
+
+// FindPrev searches backward before `before` (wrapping around once).
+func (g *GapBuf) FindPrev(needle const []byte, before usize, caseSensitive bool) (usize, bool) {
+	n := g.Len()
+	m := len(needle)
+	if m == 0 || m > n {
+		return 0, false
+	}
+	limit := n - m
+	if before > limit+1 {
+		before = limit + 1
+	}
+	if before > 0 {
+		for k := before; k > 0; k-- {
+			p := k - 1
+			if g.matchAt(p, needle, caseSensitive) {
+				return p, true
+			}
+		}
+	}
+	for k := limit + 1; k > before; k-- {
+		p := k - 1
+		if g.matchAt(p, needle, caseSensitive) {
+			return p, true
+		}
+	}
+	return 0, false
+}
+
+// CountMatches counts total occurrences of `needle` and returns (total, 1-based index of match at curPos).
+func (g *GapBuf) CountMatches(needle const []byte, curPos usize, caseSensitive bool) (usize, usize) {
+	n := g.Len()
+	m := len(needle)
+	if m == 0 || m > n {
+		return 0, 0
+	}
+	total := usize(0)
+	curIdx := usize(0)
+	limit := n - m + 1
+	for p := usize(0); p < limit; p++ {
+		if g.matchAt(p, needle, caseSensitive) {
+			total++
+			if p == curPos {
+				curIdx = total
+			}
+		}
+	}
+	return total, curIdx
+}
+
+// FindMatchingBracket returns the matching bracket offset for '()[]{}' at cursor or cursor-1.
+func (g *GapBuf) FindMatchingBracket(pos usize) (usize, usize, bool) {
+	n := g.Len()
+	if n == 0 {
+		return 0, 0, false
+	}
+	checkPos := pos
+	var ch byte = 0
+	if checkPos < n {
+		c := g.ByteAt(checkPos)
+		if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' {
+			ch = c
+		}
+	}
+	if ch == 0 && pos > 0 {
+		c := g.ByteAt(pos - 1)
+		if c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' {
+			ch = c
+			checkPos = pos - 1
+		}
+	}
+	if ch == 0 {
+		return 0, 0, false
+	}
+	var target byte = 0
+	forward := true
+	if ch == '(' {
+		target = ')'
+	} else if ch == '[' {
+		target = ']'
+	} else if ch == '{' {
+		target = '}'
+	} else if ch == ')' {
+		target = '('
+		forward = false
+	} else if ch == ']' {
+		target = '['
+		forward = false
+	} else {
+		target = '{'
+		forward = false
+	}
+
+	const maxScan usize = 16384
+	depth := usize(1)
+	if forward {
+		limit := checkPos + 1 + maxScan
+		if limit > n {
+			limit = n
+		}
+		for p := checkPos + 1; p < limit; p++ {
+			b := g.ByteAt(p)
+			if b == ch {
+				depth++
+			} else if b == target {
+				depth--
+				if depth == 0 {
+					return checkPos, p, true
+				}
+			}
+		}
+	} else {
+		var start usize = 0
+		if checkPos > maxScan {
+			start = checkPos - maxScan
+		}
+		for k := checkPos; k > start; k-- {
+			p := k - 1
+			b := g.ByteAt(p)
+			if b == ch {
+				depth++
+			} else if b == target {
+				depth--
+				if depth == 0 {
+					return checkPos, p, true
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}

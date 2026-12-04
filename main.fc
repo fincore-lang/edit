@@ -1,0 +1,217 @@
+// edit — Modern, zero-GC, zero-libc terminal text editor in pure FinCore.
+//
+// Usage:
+//   edit [file[:line]]
+//   edit --version
+//   edit --help
+package main with Stdio, Env, Mem, Syscall, Div, Unsafe
+
+import (
+	"std/arena"
+	"github.com/fincore-lang/edit/buffer"
+	"github.com/fincore-lang/edit/input"
+	"github.com/fincore-lang/edit/term"
+)
+
+const (
+	EditVersion = "0.1.0"
+
+	SlabSizeBytes    usize = 16 * 1024 * 1024 // 16 MiB demand-paged virtual slab
+	TextBufBytes     usize = 8 * 1024 * 1024  // 8 MiB Gap Buffer
+	UndoPayloadBytes usize = 4 * 1024 * 1024  // 4 MiB Undo/Redo byte log
+	ClipBufBytes     usize = 1 * 1024 * 1024  // 1 MiB Clipboard
+	FrameBufBytes    usize = 512 * 1024       // 512 KiB single-write ANSI frame
+	MaxLineCount     usize = 131072           // 131K indexed lines
+)
+
+func strEqBytes(a const []byte, lit string) bool {
+	b := strView(lit)
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// parseFileArg splits "path/to/file.fc:42" into (path, lineNumber).
+func parseFileArg(arg const []byte) (const []byte, usize) {
+	colon := usize(0)
+	found := false
+	for i := usize(0); i < len(arg); i++ {
+		if arg[i] == ':' {
+			colon = i
+			found = true
+		}
+	}
+	if !found || colon == 0 || colon+1 >= len(arg) {
+		return arg, 0
+	}
+	if ln, ok := parseUintSlice(arg[colon+1:]); ok && ln > 0 {
+		return arg[:colon], ln
+	}
+	return arg, 0
+}
+
+func saveEditorFile(ed *Editor, sys Syscall) with Div, Unsafe {
+	if ed.FileNameLen == 0 {
+		return
+	}
+	errno := term.WriteFileAtomic(sys, ed.FileName[:ed.FileNameLen], ed.Buf.FirstHalf(), ed.Buf.SecondHalf())
+	if errno != 0 {
+		var msg [128]byte
+		n := formatTo(msg[:], "Save failed (errno=%d)", errno)
+		ed.SetStatus(msg[:n])
+	} else {
+		ed.Hist.MarkSaved()
+		var msg [128]byte
+		n := formatTo(msg[:], "Saved %d bytes", u64(ed.Buf.Len()))
+		ed.SetStatus(msg[:n])
+	}
+	ed.NeedRedraw = true
+}
+
+driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe {
+	// Parse CLI arguments
+	var fileArg [MaxFileNameLen]byte
+	fileArgLen := usize(0)
+	var startLine usize = 0
+
+	argc := env.ArgsCount()
+	for i := usize(1); i < argc; i++ {
+		a := strView(env.Arg(i))
+		if strEqBytes(a, "--version") || strEqBytes(a, "-v") {
+			return io.WriteStdout("fincore-edit v" + EditVersion + " (zero-GC, zero-libc, pure FinCore)\n")
+		}
+		if strEqBytes(a, "--help") || strEqBytes(a, "-h") {
+			return io.WriteStdout(
+				"fincore-edit v" + EditVersion + " — modern zero-libc terminal text editor\n\n" +
+					"Usage: edit [file[:line]]\n\n" +
+					"Shortcuts:\n" +
+					"  Ctrl+S          Atomic save (fdatasync + rename)\n" +
+					"  Ctrl+Z / Ctrl+Y Undo / Redo\n" +
+					"  Ctrl+F          Live incremental search\n" +
+					"  Ctrl+G          Go to line\n" +
+					"  Ctrl+C / X / V  Copy / Cut / Paste (+ OSC 52 clipboard)\n" +
+					"  Ctrl+A / D / K  Select all / Duplicate line / Delete line\n" +
+					"  Alt+Up / Down   Move line up / down\n" +
+					"  Shift+Arrows    Extend selection (Ctrl+Arrows = word)\n" +
+					"  Mouse           Click cursor, drag select, wheel scroll\n" +
+					"  Ctrl+Q          Quit (warns on unsaved changes)\n",
+			)
+		}
+		if fileArgLen == 0 {
+			p, ln := parseFileArg(a)
+			n := len(p)
+			if n > MaxFileNameLen {
+				n = MaxFileNameLen
+			}
+			for k := usize(0); k < n; k++ {
+				fileArg[k] = p[k]
+			}
+			fileArgLen = n
+			startLine = ln
+		}
+	}
+
+	// Reserve a single deterministic 16 MiB demand-paged virtual slab (0 malloc, 0 GC)
+	scope slab := mem.Reserve(SlabSizeBytes) {
+		sa := arena.FromSlice(slab.Bytes())
+		textBacking := sa.AllocBytes(TextBufBytes)?
+		undoPay := sa.AllocBytes(UndoPayloadBytes)?
+		clipBacking := sa.AllocBytes(ClipBufBytes)?
+		frameBuf := sa.AllocBytes(FrameBufBytes)?
+
+		// Static line index & undo op slots carved safely from heapless stack/slab
+		var lineStarts [MaxLineCount]u32
+		var undoOps [buffer.MaxUndoOps]buffer.UndoOp
+
+		rows, cols, _ := term.GetWinSize(sys)
+		ed := Editor{
+			Buf:     buffer.NewGapBuf(textBacking),
+			Lines:   buffer.NewLineIndex(lineStarts[:]),
+			Hist:    buffer.NewHistory(undoOps[:], undoPay),
+			ClipBuf: clipBacking,
+		}
+		ed.InitDefaults(rows, cols)
+
+		if fileArgLen > 0 {
+			ed.SetFileName(fileArg[:fileArgLen])
+			nRead, errno := term.ReadFile(sys, ed.FileName[:ed.FileNameLen], textBacking)
+			if errno == 0 {
+				ed.Buf.AdoptPrefix(nRead)
+				ed.Lines.Sync(&ed.Buf)
+				if startLine > 0 {
+					ed.JumpToLine(startLine)
+				}
+				var msg [128]byte
+				mn := formatTo(msg[:], "Opened %d lines (%d bytes)", u64(ed.Lines.LineCount()), u64(ed.Buf.Len()))
+				ed.SetStatus(msg[:mn])
+			} else if errno == term.ErrNoEnt {
+				ed.SetStatusStr("New file")
+			} else {
+				var msg [128]byte
+				mn := formatTo(msg[:], "Open failed (errno=%d)", errno)
+				ed.SetStatus(msg[:mn])
+			}
+		} else {
+			ed.SetStatusStr("fincore-edit v" + EditVersion + " — Ctrl+S Save  Ctrl+F Find  Ctrl+Q Quit")
+		}
+
+		var tty term.TTY
+		if rawErr := tty.EnterRaw(sys); rawErr != 0 {
+			var emsg [128]byte
+			en := formatTo(emsg[:], "edit: stdin is not a TTY (errno=%d)\n", rawErr)
+			_ = io.WriteStdout(emsg[:en])
+			return nil
+		}
+		defer tty.Restore(sys)
+
+		var inBuf [2048]byte
+		for !ed.WantQuit {
+			// Check terminal resize
+			nr, nc, okW := term.GetWinSize(sys)
+			if okW && (nr != ed.ScreenRows || nc != ed.ScreenCols) {
+				ed.ScreenRows = nr
+				ed.ScreenCols = nc
+				ed.NeedRedraw = true
+			}
+
+			if ed.NeedRedraw {
+				nFrame := ed.Render(frameBuf)
+				if nFrame > 0 {
+					_ = term.WriteStdout(sys, frameBuf[:nFrame])
+				}
+			}
+
+			if !term.PollStdin(sys, 50) {
+				continue
+			}
+			nIn := term.ReadStdin(sys, inBuf[:])
+			pos := usize(0)
+			for pos < nIn {
+				ev, consumed := input.ParseNext(inBuf[pos:nIn])
+				if consumed == 0 {
+					break
+				}
+				pos += consumed
+				ed.HandleEvent(ev)
+				if ed.WantClipSync {
+					ed.WantClipSync = false
+					term.CopyOSC52(sys, ed.ClipBuf[:ed.ClipLen])
+				}
+				if ed.WantSave {
+					ed.WantSave = false
+					saveEditorFile(&ed, sys)
+				}
+				if ed.WantQuit {
+					break
+				}
+			}
+		}
+	}
+	return nil
+}

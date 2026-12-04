@@ -1,0 +1,1056 @@
+// Package main — Core headless Editor state machine (0 syscalls in core logic,
+// 100% unit-testable with simulated input events and ANSI frame inspection).
+package main
+
+import (
+	"github.com/fincore-lang/edit/buffer"
+	"github.com/fincore-lang/edit/input"
+	"github.com/fincore-lang/edit/render"
+	"github.com/fincore-lang/edit/syntax"
+)
+
+const (
+	MaxFileNameLen usize = 256
+	MaxPromptLen   usize = 256
+	MaxStatusLen   usize = 192
+)
+
+type Editor struct {
+	Buf  buffer.GapBuf
+	Lines buffer.LineIndex
+	Hist buffer.History
+
+	ClipBuf []byte
+	ClipLen usize
+
+	ScreenRows usize
+	ScreenCols usize
+	ScrollRow  usize
+	ScrollCol  usize
+	TabWidth   usize
+
+	Cursor      usize
+	DesiredCol  usize
+	HasDesired  bool
+	HasAnchor   bool
+	Anchor      usize
+
+	Lang u8
+
+	FileName    [MaxFileNameLen]byte
+	FileNameLen usize
+
+	PromptMode  u8
+	PromptBuf   [MaxPromptLen]byte
+	PromptLen   usize
+	SearchSaved usize
+	SearchTotal usize
+	SearchIdx   usize
+
+	StatusBuf [MaxStatusLen]byte
+	StatusLen usize
+
+	InPaste      bool
+	PasteGroupID u32
+	QuitWarned   bool
+	WantQuit     bool
+	WantSave     bool
+	WantClipSync bool
+	NeedRedraw   bool
+}
+
+func (ed *Editor) InitDefaults(rows usize, cols usize) {
+	ed.ClipLen = 0
+	ed.ScreenRows = rows
+	ed.ScreenCols = cols
+	ed.ScrollRow = 0
+	ed.ScrollCol = 0
+	ed.TabWidth = 4
+	ed.Cursor = 0
+	ed.DesiredCol = 0
+	ed.HasDesired = false
+	ed.HasAnchor = false
+	ed.Anchor = 0
+	ed.Lang = syntax.LangPlain
+	ed.FileNameLen = 0
+	ed.PromptMode = render.PromptNone
+	ed.PromptLen = 0
+	ed.StatusLen = 0
+	ed.InPaste = false
+	ed.QuitWarned = false
+	ed.WantQuit = false
+	ed.WantSave = false
+	ed.WantClipSync = false
+	ed.NeedRedraw = true
+	ed.Lines.Sync(&ed.Buf)
+}
+
+func (ed *Editor) SetFileName(name const []byte) {
+	n := len(name)
+	if n > MaxFileNameLen {
+		n = MaxFileNameLen
+	}
+	for i := usize(0); i < n; i++ {
+		ed.FileName[i] = name[i]
+	}
+	ed.FileNameLen = n
+	ed.Lang = syntax.DetectLang(ed.FileName[:ed.FileNameLen])
+}
+
+func (ed *Editor) SetStatus(msg const []byte) {
+	n := len(msg)
+	if n > MaxStatusLen {
+		n = MaxStatusLen
+	}
+	for i := usize(0); i < n; i++ {
+		ed.StatusBuf[i] = msg[i]
+	}
+	ed.StatusLen = n
+}
+
+func (ed *Editor) SetStatusStr(msg string) {
+	ed.SetStatus(strView(msg))
+}
+
+func (ed *Editor) ClearSelection() {
+	ed.HasAnchor = false
+}
+
+func (ed *Editor) SelectionRange() (usize, usize, bool) {
+	if !ed.HasAnchor || ed.Anchor == ed.Cursor {
+		return 0, 0, false
+	}
+	if ed.Anchor < ed.Cursor {
+		return ed.Anchor, ed.Cursor, true
+	}
+	return ed.Cursor, ed.Anchor, true
+}
+
+func (ed *Editor) beginOrKeepSelection(shift bool) {
+	if shift {
+		if !ed.HasAnchor {
+			ed.Anchor = ed.Cursor
+			ed.HasAnchor = true
+		}
+	} else {
+		ed.HasAnchor = false
+	}
+}
+
+func (ed *Editor) deleteSelection(groupID u32) bool {
+	s, e, ok := ed.SelectionRange()
+	if !ok {
+		return false
+	}
+	ed.Hist.RecordDelete(&ed.Buf, s, e-s, ed.Cursor, s, groupID)
+	_ = ed.Buf.Delete(s, e-s)
+	ed.Cursor = s
+	ed.HasAnchor = false
+	ed.HasDesired = false
+	return true
+}
+
+func (ed *Editor) JumpToLine(line1Based usize) {
+	ed.Lines.Sync(&ed.Buf)
+	total := ed.Lines.LineCount()
+	var row usize = 0
+	if line1Based > 0 {
+		row = line1Based - 1
+	}
+	if row >= total {
+		row = total - 1
+	}
+	ed.Cursor = ed.Lines.LineStart(row)
+	ed.HasAnchor = false
+	ed.HasDesired = false
+	ed.EnsureVisible()
+}
+
+func (ed *Editor) EnsureVisible() {
+	ed.Lines.Sync(&ed.Buf)
+	if ed.ScreenRows < 3 || ed.ScreenCols < 10 {
+		return
+	}
+	textRows := ed.ScreenRows - 2
+	gutter := render.GutterWidth(ed.Lines.LineCount())
+	textCols := usize(1)
+	if ed.ScreenCols > gutter {
+		textCols = ed.ScreenCols - gutter
+	}
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	vcol := ed.Lines.DisplayCol(&ed.Buf, row, ed.Cursor, ed.TabWidth)
+
+	// Vertical scroll margin (keep 2 lines of context when possible)
+	margin := usize(2)
+	if textRows <= 5 {
+		margin = 0
+	}
+	if row < ed.ScrollRow+margin {
+		if row > margin {
+			ed.ScrollRow = row - margin
+		} else {
+			ed.ScrollRow = 0
+		}
+	}
+	if row+margin >= ed.ScrollRow+textRows {
+		ed.ScrollRow = row + margin + 1 - textRows
+	}
+	// Horizontal scroll
+	if vcol < ed.ScrollCol {
+		ed.ScrollCol = vcol
+	}
+	if vcol >= ed.ScrollCol+textCols {
+		ed.ScrollCol = vcol + 1 - textCols
+	}
+}
+
+func (ed *Editor) Render(outBuf []byte) usize {
+	ed.Lines.Sync(&ed.Buf)
+	ed.EnsureVisible()
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	vcol := ed.Lines.DisplayCol(&ed.Buf, row, ed.Cursor, ed.TabWidth)
+	selS, selE, hasSel := ed.SelectionRange()
+	brA, brB, hasBr := ed.Buf.FindMatchingBracket(ed.Cursor)
+
+	vs := render.ViewState{
+		ScreenRows:   ed.ScreenRows,
+		ScreenCols:   ed.ScreenCols,
+		ScrollRow:    ed.ScrollRow,
+		ScrollCol:    ed.ScrollCol,
+		TabWidth:     ed.TabWidth,
+		CursorPos:    ed.Cursor,
+		CursorRow:    row,
+		CursorCol:    vcol,
+		HasSelection: hasSel,
+		SelStart:     selS,
+		SelEnd:       selE,
+		HasBracket:   hasBr,
+		BracketA:     brA,
+		BracketB:     brB,
+		Lang:         ed.Lang,
+		Dirty:        ed.Hist.IsDirty(),
+		UndoDepth:    ed.Hist.UndoDepth(),
+		FileName:     ed.FileName[:ed.FileNameLen],
+		PromptMode:   ed.PromptMode,
+		PromptQuery:  ed.PromptBuf[:ed.PromptLen],
+		SearchTotal:  ed.SearchTotal,
+		SearchCurIdx: ed.SearchIdx,
+		CaseSens:     false,
+		StatusMsg:    ed.StatusBuf[:ed.StatusLen],
+	}
+	ed.NeedRedraw = false
+	return render.RenderFrame(&ed.Buf, &ed.Lines, &vs, outBuf)
+}
+
+func (ed *Editor) copyToClipboard(start usize, count usize) {
+	if count == 0 || len(ed.ClipBuf) == 0 {
+		return
+	}
+	if count > len(ed.ClipBuf) {
+		count = len(ed.ClipBuf)
+	}
+	ed.ClipLen = ed.Buf.CopyRange(start, count, ed.ClipBuf[:count])
+	ed.WantClipSync = true
+}
+
+func (ed *Editor) insertNewlineAutoIndent() {
+	ed.Lines.Sync(&ed.Buf)
+	gid := ed.Hist.NextGroup()
+	_ = ed.deleteSelection(gid)
+	ed.Lines.Sync(&ed.Buf)
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	ls := ed.Lines.LineStart(row)
+
+	// Capture leading indentation of current line (up to cursor)
+	var ind [136]byte
+	ind[0] = '\n'
+	n := usize(1)
+	p := ls
+	for step := usize(0); step < 128 && p < ed.Cursor; step++ {
+		b := ed.Buf.ByteAt(p)
+		if b != ' ' && b != '\t' {
+			break
+		}
+		ind[n] = b
+		n++
+		p++
+	}
+	// Extra indent level after '{' or ':' (FinCore / C / Go / Rust / Python)
+	if ed.Cursor > ls {
+		prev := ed.Buf.ByteAt(ed.Cursor - 1)
+		if prev == '{' || prev == ':' {
+			if n > 1 && ind[1] == '\t' {
+				ind[n] = '\t'
+				n++
+			} else if n+4 <= len(ind) {
+				ind[n] = ' '
+				ind[n+1] = ' '
+				ind[n+2] = ' '
+				ind[n+3] = ' '
+				n += 4
+			}
+		}
+	}
+	curBefore := ed.Cursor
+	if ed.Buf.Insert(ed.Cursor, ind[:n]) {
+		ed.Cursor += n
+		ed.Hist.RecordInsert(curBefore, ind[:n], curBefore, ed.Cursor, gid, false)
+	}
+	ed.HasDesired = false
+}
+
+func (ed *Editor) duplicateLine() {
+	ed.Lines.Sync(&ed.Buf)
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	ls := ed.Lines.LineStart(row)
+	le := ed.Lines.LineEnd(&ed.Buf, row)
+	ll := le - ls
+	if ll > 2047 {
+		ll = 2047
+	}
+	var tmp [2048]byte
+	tmp[0] = '\n'
+	copied := ed.Buf.CopyRange(ls, ll, tmp[1:1+ll])
+	gid := ed.Hist.NextGroup()
+	curBefore := ed.Cursor
+	if ed.Buf.Insert(le, tmp[:1+copied]) {
+		ed.Cursor = le + 1 + (ed.Cursor - ls)
+		if ed.Cursor > ed.Buf.Len() {
+			ed.Cursor = ed.Buf.Len()
+		}
+		ed.Hist.RecordInsert(le, tmp[:1+copied], curBefore, ed.Cursor, gid, false)
+	}
+	ed.HasAnchor = false
+	ed.HasDesired = false
+}
+
+func (ed *Editor) deleteCurrentLine() {
+	ed.Lines.Sync(&ed.Buf)
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	ls := ed.Lines.LineStart(row)
+	rawEnd := ed.Lines.LineRawEnd(&ed.Buf, row)
+	if rawEnd == ls && ls > 0 {
+		ls-- // remove preceding newline on empty last line
+	}
+	if rawEnd <= ls {
+		return
+	}
+	ed.copyToClipboard(ls, rawEnd-ls)
+	gid := ed.Hist.NextGroup()
+	ed.Hist.RecordDelete(&ed.Buf, ls, rawEnd-ls, ed.Cursor, ls, gid)
+	_ = ed.Buf.Delete(ls, rawEnd-ls)
+	ed.Cursor = ls
+	if ed.Cursor > ed.Buf.Len() {
+		ed.Cursor = ed.Buf.Len()
+	}
+	ed.HasAnchor = false
+	ed.HasDesired = false
+}
+
+func (ed *Editor) moveLine(dir i32) {
+	ed.Lines.Sync(&ed.Buf)
+	total := ed.Lines.LineCount()
+	row, colOff := ed.Lines.OffsetToRowCol(ed.Cursor)
+	if dir < 0 && row == 0 {
+		return
+	}
+	if dir > 0 && row+1 >= total {
+		return
+	}
+	var r1 usize = row
+	var r2 usize = row
+	if dir < 0 {
+		r1 = row - 1
+		r2 = row
+	} else {
+		r1 = row
+		r2 = row + 1
+	}
+	s1 := ed.Lines.LineStart(r1)
+	e1 := ed.Lines.LineEnd(&ed.Buf, r1)
+	s2 := ed.Lines.LineStart(r2)
+	e2 := ed.Lines.LineEnd(&ed.Buf, r2)
+	l1 := e1 - s1
+	l2 := e2 - s2
+	if l1+l2+1 > 4096 {
+		return
+	}
+	var swapped [4096]byte
+	_ = ed.Buf.CopyRange(s2, l2, swapped[:l2])
+	swapped[l2] = '\n'
+	_ = ed.Buf.CopyRange(s1, l1, swapped[l2+1:l2+1+l1])
+
+	span := e2 - s1
+	gid := ed.Hist.NextGroup()
+	var newCur usize = s1 + colOff
+	if dir > 0 {
+		newCur = s1 + l2 + 1 + colOff
+	}
+	ed.Hist.RecordDelete(&ed.Buf, s1, span, ed.Cursor, s1, gid)
+	_ = ed.Buf.Delete(s1, span)
+	_ = ed.Buf.Insert(s1, swapped[:l1+l2+1])
+	ed.Hist.RecordInsert(s1, swapped[:l1+l2+1], s1, newCur, gid, false)
+	ed.Cursor = newCur
+	ed.HasAnchor = false
+	ed.HasDesired = false
+}
+
+func (ed *Editor) updateLiveSearch(fromPos usize, backward bool) {
+	q := ed.PromptBuf[:ed.PromptLen]
+	if len(q) == 0 {
+		ed.SearchTotal = 0
+		ed.SearchIdx = 0
+		return
+	}
+	var pos usize = 0
+	var ok bool = false
+	if backward {
+		pos, ok = ed.Buf.FindPrev(q, fromPos, false)
+	} else {
+		pos, ok = ed.Buf.FindNext(q, fromPos, false)
+	}
+	if ok {
+		ed.Cursor = pos
+		ed.HasAnchor = false
+		ed.EnsureVisible()
+	}
+	tot, idx := ed.Buf.CountMatches(q, ed.Cursor, false)
+	ed.SearchTotal = tot
+	ed.SearchIdx = idx
+}
+
+func parseUintSlice(b const []byte) (usize, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	v := usize(0)
+	for i := usize(0); i < len(b); i++ {
+		if b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		v = v*10 + usize(b[i]-'0')
+	}
+	return v, true
+}
+
+func (ed *Editor) handlePromptEvent(ev input.Event) {
+	if ev.Kind == input.EvKey && ev.Key == input.KeyEsc {
+		if ed.PromptMode == render.PromptSearch && ed.SearchTotal == 0 {
+			ed.Cursor = ed.SearchSaved
+		}
+		ed.PromptMode = render.PromptNone
+		ed.SetStatusStr("")
+		return
+	}
+	if ev.Kind == input.EvKey && ev.Key == input.KeyEnter {
+		if ed.PromptMode == render.PromptSearch {
+			if ed.PromptLen > 0 {
+				ed.updateLiveSearch(ed.Cursor+1, false)
+			}
+			return
+		}
+		if ed.PromptMode == render.PromptGoto {
+			if ln, ok := parseUintSlice(ed.PromptBuf[:ed.PromptLen]); ok && ln > 0 {
+				ed.JumpToLine(ln)
+				ed.SetStatusStr("Jumped to line")
+			} else {
+				ed.SetStatusStr("Invalid line number")
+			}
+			ed.PromptMode = render.PromptNone
+			return
+		}
+		if ed.PromptMode == render.PromptSaveAs {
+			if ed.PromptLen > 0 {
+				ed.SetFileName(ed.PromptBuf[:ed.PromptLen])
+				ed.WantSave = true
+			}
+			ed.PromptMode = render.PromptNone
+			return
+		}
+	}
+	if ev.Kind == input.EvKey && ed.PromptMode == render.PromptSearch {
+		if ev.Key == input.KeyDown || (ev.Mods == input.ModCtrl && ev.Key == 'f') {
+			ed.updateLiveSearch(ed.Cursor+1, false)
+			return
+		}
+		if ev.Key == input.KeyUp {
+			ed.updateLiveSearch(ed.Cursor, true)
+			return
+		}
+	}
+	if ev.Kind == input.EvKey && ev.Key == input.KeyBackspace {
+		if ed.PromptLen > 0 {
+			// Step back one UTF-8 character in PromptBuf
+			p := ed.PromptLen - 1
+			for step := usize(0); step < 3 && p > 0; step++ {
+				if !buffer.IsUTF8Cont(ed.PromptBuf[p]) {
+					break
+				}
+				p--
+			}
+			ed.PromptLen = p
+			if ed.PromptMode == render.PromptSearch {
+				ed.updateLiveSearch(ed.SearchSaved, false)
+			}
+		}
+		return
+	}
+	if ev.Kind == input.EvChar && ev.TextLen > 0 {
+		tl := usize(ev.TextLen)
+		if ed.PromptLen+tl <= MaxPromptLen {
+			for i := usize(0); i < tl; i++ {
+				ed.PromptBuf[ed.PromptLen+i] = ev.Text[i]
+			}
+			ed.PromptLen += tl
+			if ed.PromptMode == render.PromptSearch {
+				ed.updateLiveSearch(ed.SearchSaved, false)
+			}
+		}
+	}
+}
+
+func (ed *Editor) handleMouseEvent(ev input.Event) {
+	ed.Lines.Sync(&ed.Buf)
+	textRows := usize(1)
+	if ed.ScreenRows > 2 {
+		textRows = ed.ScreenRows - 2
+	}
+	total := ed.Lines.LineCount()
+
+	if ev.MouseKind == input.MouseWheelUp {
+		if ed.ScrollRow >= 3 {
+			ed.ScrollRow -= 3
+		} else {
+			ed.ScrollRow = 0
+		}
+		return
+	}
+	if ev.MouseKind == input.MouseWheelDown {
+		if ed.ScrollRow+3 < total {
+			ed.ScrollRow += 3
+		} else if total > 0 {
+			ed.ScrollRow = total - 1
+		}
+		return
+	}
+	if ev.MouseKind == input.MousePress || ev.MouseKind == input.MouseDrag {
+		if ev.Row >= textRows {
+			return
+		}
+		row := ed.ScrollRow + ev.Row
+		if row >= total {
+			row = total - 1
+		}
+		gutter := render.GutterWidth(total)
+		var vcol usize = ed.ScrollCol
+		if ev.Col >= gutter {
+			vcol = ed.ScrollCol + (ev.Col - gutter)
+		}
+		pos := ed.Lines.OffsetForDisplayCol(&ed.Buf, row, vcol, ed.TabWidth)
+		if ev.MouseKind == input.MousePress {
+			if (ev.Mods & input.ModShift) != 0 {
+				ed.beginOrKeepSelection(true)
+			} else {
+				ed.Anchor = pos
+				ed.HasAnchor = false
+			}
+		} else {
+			// MouseDrag extends selection from press anchor
+			if !ed.HasAnchor {
+				ed.Anchor = ed.Cursor
+				ed.HasAnchor = true
+			}
+		}
+		ed.Cursor = pos
+		ed.HasDesired = false
+	}
+}
+
+// HandleEvent processes a single parsed input Event (key, char, mouse, or paste).
+func (ed *Editor) HandleEvent(ev input.Event) {
+	if ev.Kind == input.EvNone {
+		return
+	}
+	ed.NeedRedraw = true
+
+	// Bracketed paste mode: insert raw text cleanly without triggering auto-indent or shortcuts
+	if ev.Kind == input.EvPasteStart {
+		ed.InPaste = true
+		ed.PasteGroupID = ed.Hist.NextGroup()
+		_ = ed.deleteSelection(ed.PasteGroupID)
+		return
+	}
+	if ev.Kind == input.EvPasteEnd {
+		ed.InPaste = false
+		ed.PasteGroupID = 0
+		ed.EnsureVisible()
+		return
+	}
+	if ed.InPaste {
+		if ev.Kind == input.EvChar && ev.TextLen > 0 {
+			curBefore := ed.Cursor
+			tl := usize(ev.TextLen)
+			if ed.Buf.Insert(ed.Cursor, ev.Text[:tl]) {
+				ed.Cursor += tl
+				ed.Hist.RecordInsert(curBefore, ev.Text[:tl], curBefore, ed.Cursor, ed.PasteGroupID, false)
+			}
+		} else if ev.Kind == input.EvKey && ev.Key == input.KeyEnter {
+			var nl [1]byte
+			nl[0] = '\n'
+			curBefore := ed.Cursor
+			if ed.Buf.Insert(ed.Cursor, nl[:]) {
+				ed.Cursor++
+				ed.Hist.RecordInsert(curBefore, nl[:], curBefore, ed.Cursor, ed.PasteGroupID, false)
+			}
+		} else if ev.Kind == input.EvKey && ev.Key == input.KeyTab {
+			var tb [1]byte
+			tb[0] = '\t'
+			curBefore := ed.Cursor
+			if ed.Buf.Insert(ed.Cursor, tb[:]) {
+				ed.Cursor++
+				ed.Hist.RecordInsert(curBefore, tb[:], curBefore, ed.Cursor, ed.PasteGroupID, false)
+			}
+		}
+		return
+	}
+
+	// Clear transient quit warning on any key other than Ctrl+Q
+	if !(ev.Kind == input.EvKey && ev.Mods == input.ModCtrl && ev.Key == 'q') {
+		ed.QuitWarned = false
+	}
+
+	if ed.PromptMode != render.PromptNone {
+		ed.handlePromptEvent(ev)
+		return
+	}
+
+	if ev.Kind == input.EvMouse {
+		ed.handleMouseEvent(ev)
+		return
+	}
+
+	// Clear transient status message on active editing
+	ed.StatusLen = 0
+
+	// Printable UTF-8 character
+	if ev.Kind == input.EvChar && ev.TextLen > 0 {
+		tl := usize(ev.TextLen)
+		var gid u32 = 0
+		allowCoalesce := true
+		if ed.HasAnchor && ed.Anchor != ed.Cursor {
+			gid = ed.Hist.NextGroup()
+			_ = ed.deleteSelection(gid)
+			allowCoalesce = false
+		}
+		curBefore := ed.Cursor
+		if ed.Buf.Insert(ed.Cursor, ev.Text[:tl]) {
+			ed.Cursor += tl
+			ed.Hist.RecordInsert(curBefore, ev.Text[:tl], curBefore, ed.Cursor, gid, allowCoalesce)
+		} else {
+			ed.SetStatusStr("Buffer full (8 MiB limit)")
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+
+	if ev.Kind != input.EvKey {
+		return
+	}
+
+	shift := (ev.Mods & input.ModShift) != 0
+	ctrl := (ev.Mods & input.ModCtrl) != 0
+	alt := (ev.Mods & input.ModAlt) != 0
+
+	// --- Control shortcuts ---
+	if ctrl && !alt {
+		if ev.Key == 'q' {
+			if ed.Hist.IsDirty() && !ed.QuitWarned {
+				ed.QuitWarned = true
+				ed.SetStatusStr("Unsaved changes! Press Ctrl+Q again to quit, or Ctrl+S to save.")
+				return
+			}
+			ed.WantQuit = true
+			return
+		}
+		if ev.Key == 's' {
+			if ed.FileNameLen == 0 {
+				ed.PromptMode = render.PromptSaveAs
+				ed.PromptLen = 0
+				return
+			}
+			ed.WantSave = true
+			return
+		}
+		if ev.Key == 'z' {
+			if shift {
+				if newCur, ok := ed.Hist.Redo(&ed.Buf); ok {
+					ed.Cursor = newCur
+					ed.HasAnchor = false
+					ed.HasDesired = false
+					ed.SetStatusStr("Redo")
+					ed.EnsureVisible()
+				}
+				return
+			}
+			if newCur, ok := ed.Hist.Undo(&ed.Buf); ok {
+				ed.Cursor = newCur
+				ed.HasAnchor = false
+				ed.HasDesired = false
+				ed.SetStatusStr("Undo")
+				ed.EnsureVisible()
+			} else {
+				ed.SetStatusStr("Nothing to undo")
+			}
+			return
+		}
+		if ev.Key == 'y' {
+			if newCur, ok := ed.Hist.Redo(&ed.Buf); ok {
+				ed.Cursor = newCur
+				ed.HasAnchor = false
+				ed.HasDesired = false
+				ed.SetStatusStr("Redo")
+				ed.EnsureVisible()
+			} else {
+				ed.SetStatusStr("Nothing to redo")
+			}
+			return
+		}
+		if ev.Key == 'a' {
+			ed.Anchor = 0
+			ed.Cursor = ed.Buf.Len()
+			ed.HasAnchor = ed.Cursor > 0
+			ed.HasDesired = false
+			return
+		}
+		if ev.Key == 'c' {
+			if s, e, ok := ed.SelectionRange(); ok {
+				ed.copyToClipboard(s, e-s)
+				ed.SetStatusStr("Copied selection")
+			} else {
+				ed.Lines.Sync(&ed.Buf)
+				row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+				ls := ed.Lines.LineStart(row)
+				le := ed.Lines.LineRawEnd(&ed.Buf, row)
+				ed.copyToClipboard(ls, le-ls)
+				ed.SetStatusStr("Copied line")
+			}
+			return
+		}
+		if ev.Key == 'x' {
+			if s, e, ok := ed.SelectionRange(); ok {
+				ed.copyToClipboard(s, e-s)
+				gid := ed.Hist.NextGroup()
+				_ = ed.deleteSelection(gid)
+				ed.SetStatusStr("Cut selection")
+				ed.EnsureVisible()
+			} else {
+				ed.deleteCurrentLine()
+				ed.SetStatusStr("Cut line")
+				ed.EnsureVisible()
+			}
+			return
+		}
+		if ev.Key == 'v' {
+			if ed.ClipLen > 0 {
+				gid := ed.Hist.NextGroup()
+				_ = ed.deleteSelection(gid)
+				curBefore := ed.Cursor
+				if ed.Buf.Insert(ed.Cursor, ed.ClipBuf[:ed.ClipLen]) {
+					ed.Cursor += ed.ClipLen
+					ed.Hist.RecordInsert(curBefore, ed.ClipBuf[:ed.ClipLen], curBefore, ed.Cursor, gid, false)
+					ed.SetStatusStr("Pasted")
+				} else {
+					ed.SetStatusStr("Buffer full")
+				}
+				ed.HasDesired = false
+				ed.EnsureVisible()
+			}
+			return
+		}
+		if ev.Key == 'f' {
+			ed.PromptMode = render.PromptSearch
+			ed.SearchSaved = ed.Cursor
+			// Pre-fill search with current selection if short and single-line
+			if s, e, ok := ed.SelectionRange(); ok && e-s <= 64 {
+				singleLine := true
+				for p := s; p < e; p++ {
+					if ed.Buf.ByteAt(p) == '\n' {
+						singleLine = false
+						break
+					}
+				}
+				if singleLine {
+					ed.PromptLen = ed.Buf.CopyRange(s, e-s, ed.PromptBuf[:e-s])
+				}
+			}
+			ed.updateLiveSearch(ed.Cursor, false)
+			return
+		}
+		if ev.Key == 'g' {
+			ed.PromptMode = render.PromptGoto
+			ed.PromptLen = 0
+			return
+		}
+		if ev.Key == 'd' {
+			ed.duplicateLine()
+			ed.EnsureVisible()
+			return
+		}
+		if ev.Key == 'k' {
+			ed.deleteCurrentLine()
+			ed.EnsureVisible()
+			return
+		}
+	}
+
+	// --- Alt+Up / Alt+Down: Move line ---
+	if alt && !ctrl {
+		if ev.Key == input.KeyUp {
+			ed.moveLine(-1)
+			ed.EnsureVisible()
+			return
+		}
+		if ev.Key == input.KeyDown {
+			ed.moveLine(1)
+			ed.EnsureVisible()
+			return
+		}
+	}
+
+	// --- Editing keys ---
+	if ev.Key == input.KeyEsc {
+		ed.ClearSelection()
+		return
+	}
+	if ev.Key == input.KeyEnter {
+		ed.insertNewlineAutoIndent()
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyTab {
+		if shift {
+			// Unindent current line by up to 4 spaces or 1 tab
+			ed.Lines.Sync(&ed.Buf)
+			row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ls := ed.Lines.LineStart(row)
+			le := ed.Lines.LineEnd(&ed.Buf, row)
+			rem := usize(0)
+			if ls < le && ed.Buf.ByteAt(ls) == '\t' {
+				rem = 1
+			} else {
+				for k := usize(0); k < ed.TabWidth && ls+k < le; k++ {
+					if ed.Buf.ByteAt(ls+k) != ' ' {
+						break
+					}
+					rem++
+				}
+			}
+			if rem > 0 {
+				gid := ed.Hist.NextGroup()
+				newCur := ed.Cursor
+				if newCur >= ls+rem {
+					newCur -= rem
+				} else {
+					newCur = ls
+				}
+				ed.Hist.RecordDelete(&ed.Buf, ls, rem, ed.Cursor, newCur, gid)
+				_ = ed.Buf.Delete(ls, rem)
+				ed.Cursor = newCur
+				ed.HasDesired = false
+				ed.EnsureVisible()
+			}
+			return
+		}
+		// Insert tab (or spaces)
+		gid := ed.Hist.NextGroup()
+		_ = ed.deleteSelection(gid)
+		var tb [1]byte
+		tb[0] = '\t'
+		curBefore := ed.Cursor
+		if ed.Buf.Insert(ed.Cursor, tb[:]) {
+			ed.Cursor++
+			ed.Hist.RecordInsert(curBefore, tb[:], curBefore, ed.Cursor, gid, false)
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyBackspace {
+		if ed.HasAnchor && ed.Anchor != ed.Cursor {
+			gid := ed.Hist.NextGroup()
+			_ = ed.deleteSelection(gid)
+			ed.EnsureVisible()
+			return
+		}
+		if ed.Cursor == 0 {
+			return
+		}
+		var prev usize = 0
+		if ctrl {
+			prev = ed.Buf.PrevWord(ed.Cursor)
+		} else {
+			prev = ed.Buf.PrevChar(ed.Cursor)
+		}
+		gid := ed.Hist.NextGroup()
+		ed.Hist.RecordDelete(&ed.Buf, prev, ed.Cursor-prev, ed.Cursor, prev, gid)
+		_ = ed.Buf.Delete(prev, ed.Cursor-prev)
+		ed.Cursor = prev
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyDelete {
+		if ed.HasAnchor && ed.Anchor != ed.Cursor {
+			gid := ed.Hist.NextGroup()
+			_ = ed.deleteSelection(gid)
+			ed.EnsureVisible()
+			return
+		}
+		if ed.Cursor >= ed.Buf.Len() {
+			return
+		}
+		var next usize = 0
+		if ctrl {
+			next = ed.Buf.NextWord(ed.Cursor)
+		} else {
+			next = ed.Buf.NextChar(ed.Cursor)
+		}
+		gid := ed.Hist.NextGroup()
+		ed.Hist.RecordDelete(&ed.Buf, ed.Cursor, next-ed.Cursor, ed.Cursor, ed.Cursor, gid)
+		_ = ed.Buf.Delete(ed.Cursor, next-ed.Cursor)
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+
+	// --- Navigation (with Shift selection support) ---
+	ed.Lines.Sync(&ed.Buf)
+	if ev.Key == input.KeyLeft {
+		if !shift && ed.HasAnchor && ed.Anchor != ed.Cursor {
+			s, _, _ := ed.SelectionRange()
+			ed.Cursor = s
+			ed.ClearSelection()
+		} else {
+			ed.beginOrKeepSelection(shift)
+			if ctrl {
+				ed.Cursor = ed.Buf.PrevWord(ed.Cursor)
+			} else {
+				ed.Cursor = ed.Buf.PrevChar(ed.Cursor)
+			}
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyRight {
+		if !shift && ed.HasAnchor && ed.Anchor != ed.Cursor {
+			_, e, _ := ed.SelectionRange()
+			ed.Cursor = e
+			ed.ClearSelection()
+		} else {
+			ed.beginOrKeepSelection(shift)
+			if ctrl {
+				ed.Cursor = ed.Buf.NextWord(ed.Cursor)
+			} else {
+				ed.Cursor = ed.Buf.NextChar(ed.Cursor)
+			}
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyUp || ev.Key == input.KeyDown {
+		ed.beginOrKeepSelection(shift)
+		row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+		if !ed.HasDesired {
+			ed.DesiredCol = ed.Lines.DisplayCol(&ed.Buf, row, ed.Cursor, ed.TabWidth)
+			ed.HasDesired = true
+		}
+		if ev.Key == input.KeyUp {
+			if row > 0 {
+				ed.Cursor = ed.Lines.OffsetForDisplayCol(&ed.Buf, row-1, ed.DesiredCol, ed.TabWidth)
+			} else {
+				ed.Cursor = 0
+			}
+		} else {
+			total := ed.Lines.LineCount()
+			if row+1 < total {
+				ed.Cursor = ed.Lines.OffsetForDisplayCol(&ed.Buf, row+1, ed.DesiredCol, ed.TabWidth)
+			} else {
+				ed.Cursor = ed.Buf.Len()
+			}
+		}
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyHome {
+		ed.beginOrKeepSelection(shift)
+		if ctrl {
+			ed.Cursor = 0
+		} else {
+			// Smart Home: toggle between first non-whitespace and line start
+			row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ls := ed.Lines.LineStart(row)
+			le := ed.Lines.LineEnd(&ed.Buf, row)
+			firstNonWS := ls
+			for step := usize(0); step < le-ls && firstNonWS < le; step++ {
+				b := ed.Buf.ByteAt(firstNonWS)
+				if b != ' ' && b != '\t' {
+					break
+				}
+				firstNonWS++
+			}
+			if ed.Cursor == firstNonWS {
+				ed.Cursor = ls
+			} else {
+				ed.Cursor = firstNonWS
+			}
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyEnd {
+		ed.beginOrKeepSelection(shift)
+		if ctrl {
+			ed.Cursor = ed.Buf.Len()
+		} else {
+			row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ed.Cursor = ed.Lines.LineEnd(&ed.Buf, row)
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyPageUp || ev.Key == input.KeyPageDown {
+		ed.beginOrKeepSelection(shift)
+		row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+		if !ed.HasDesired {
+			ed.DesiredCol = ed.Lines.DisplayCol(&ed.Buf, row, ed.Cursor, ed.TabWidth)
+			ed.HasDesired = true
+		}
+		page := usize(10)
+		if ed.ScreenRows > 4 {
+			page = ed.ScreenRows - 3
+		}
+		total := ed.Lines.LineCount()
+		var target usize = row
+		if ev.Key == input.KeyPageUp {
+			if row > page {
+				target = row - page
+			} else {
+				target = 0
+			}
+		} else {
+			if row+page < total {
+				target = row + page
+			} else {
+				target = total - 1
+			}
+		}
+		ed.Cursor = ed.Lines.OffsetForDisplayCol(&ed.Buf, target, ed.DesiredCol, ed.TabWidth)
+		ed.EnsureVisible()
+		return
+	}
+}

@@ -1,0 +1,509 @@
+// Package render implements a 100% pure, Layer-2 Total, zero-allocation
+// TrueColor ANSI terminal renderer into a caller-owned frame buffer.
+//
+// Features:
+//   - Synchronized output (\x1b[?2026h .. \x1b[?2026l) for zero flicker
+//   - Auto-sized line number gutter with active line highlight
+//   - Incremental TrueColor syntax highlighting (Catppuccin Mocha palette)
+//   - Selection, live search matches, active match, and matching bracket highlights
+//   - Modern status bar + interactive prompt/message bar
+package render pure
+
+import (
+	"github.com/fincore-lang/edit/buffer"
+	"github.com/fincore-lang/edit/syntax"
+)
+
+const (
+	MaxLineBytes usize = 2048
+
+	PromptNone   u8 = 0
+	PromptSearch u8 = 1
+	PromptGoto   u8 = 2
+	PromptSaveAs u8 = 3
+)
+
+type ViewState struct {
+	ScreenRows usize
+	ScreenCols usize
+	ScrollRow  usize
+	ScrollCol  usize
+	TabWidth   usize
+
+	CursorPos usize
+	CursorRow usize
+	CursorCol usize // visual display col
+
+	HasSelection bool
+	SelStart     usize
+	SelEnd       usize
+
+	HasBracket bool
+	BracketA   usize
+	BracketB   usize
+
+	Lang       u8
+	Dirty      bool
+	UndoDepth  usize
+	FileName   const []byte
+
+	PromptMode   u8
+	PromptQuery  const []byte
+	SearchTotal  usize
+	SearchCurIdx usize
+	CaseSens     bool
+
+	StatusMsg const []byte
+}
+
+type FrameBuf struct {
+	buf []byte
+	pos usize
+}
+
+func (fb *FrameBuf) putByte(b byte) {
+	if fb.pos < len(fb.buf) {
+		fb.buf[fb.pos] = b
+		fb.pos++
+	}
+}
+
+func (fb *FrameBuf) putBytes(s const []byte) {
+	rem := len(fb.buf) - fb.pos
+	n := len(s)
+	if n > rem {
+		n = rem
+	}
+	for i := usize(0); i < n; i++ {
+		fb.buf[fb.pos+i] = s[i]
+	}
+	fb.pos += n
+}
+
+func (fb *FrameBuf) putStr(s string) {
+	fb.putBytes(strView(s))
+}
+
+func (fb *FrameBuf) putUint(v usize) {
+	var tmp [24]byte
+	if v == 0 {
+		fb.putByte('0')
+		return
+	}
+	n := usize(0)
+	cur := v
+	for step := usize(0); step < 24 && cur > 0; step++ {
+		tmp[n] = byte('0' + (cur % 10))
+		n++
+		cur /= 10
+	}
+	for k := n; k > 0; k-- {
+		fb.putByte(tmp[k-1])
+	}
+}
+
+func (fb *FrameBuf) putSpaces(count usize) {
+	for i := usize(0); i < count; i++ {
+		fb.putByte(' ')
+	}
+}
+
+func digitCount(v usize) usize {
+	if v < 10 {
+		return 1
+	}
+	c := usize(0)
+	cur := v
+	for step := usize(0); step < 20 && cur > 0; step++ {
+		c++
+		cur /= 10
+	}
+	return c
+}
+
+// GutterWidth returns the total columns occupied by line numbers + separator.
+func GutterWidth(totalLines usize) usize {
+	d := digitCount(totalLines)
+	if d < 3 {
+		d = 3
+	}
+	return d + 2 // " 123 "
+}
+
+func putTokFG(fb *FrameBuf, tok u8) {
+	// Catppuccin Mocha TrueColor foreground palette
+	if tok == syntax.TokComment {
+		fb.putStr("\x1b[38;2;108;112;134m") // Overlay0 italic-ish gray
+	} else if tok == syntax.TokKeyword {
+		fb.putStr("\x1b[38;2;203;166;247m") // Mauve
+	} else if tok == syntax.TokType {
+		fb.putStr("\x1b[38;2;249;226;175m") // Yellow
+	} else if tok == syntax.TokString {
+		fb.putStr("\x1b[38;2;166;227;161m") // Green
+	} else if tok == syntax.TokNumber {
+		fb.putStr("\x1b[38;2;250;179;135m") // Peach
+	} else if tok == syntax.TokOp {
+		fb.putStr("\x1b[38;2;137;220;235m") // Sky
+	} else if tok == syntax.TokMacro {
+		fb.putStr("\x1b[38;2;243;139;168m") // Red/Pink
+	} else if tok == syntax.TokHeading {
+		fb.putStr("\x1b[1;38;2;137;180;250m") // Bold Blue
+	} else {
+		fb.putStr("\x1b[38;2;205;214;244m") // Text
+	}
+}
+
+func lowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + 32
+	}
+	return b
+}
+
+func matchAtSlice(line const []byte, pos usize, needle const []byte, caseSens bool) bool {
+	if len(needle) == 0 || pos+len(needle) > len(line) {
+		return false
+	}
+	for i := usize(0); i < len(needle); i++ {
+		a := line[pos+i]
+		b := needle[i]
+		if !caseSens {
+			a = lowerASCII(a)
+			b = lowerASCII(b)
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
+// RenderFrame renders the entire editor viewport, status bar, and prompt bar
+// into `outBuf` and returns the number of ANSI bytes written.
+func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf []byte) usize {
+	fb := FrameBuf{buf: outBuf, pos: 0}
+	if vs.ScreenRows < 3 || vs.ScreenCols < 10 {
+		return 0
+	}
+	tw := vs.TabWidth
+	if tw == 0 {
+		tw = 4
+	}
+	textRows := vs.ScreenRows - 2
+	totalLines := li.LineCount()
+	gutter := GutterWidth(totalLines)
+	textCols := usize(0)
+	if vs.ScreenCols > gutter {
+		textCols = vs.ScreenCols - gutter
+	}
+
+	// Synchronized output start + hide cursor + move to (1,1)
+	fb.putStr("\x1b[?2026h\x1b[?25l\x1b[H")
+
+	// Precompute multi-line comment state up to ScrollRow (bounded to 4096 preceding lines)
+	var lineBuf [MaxLineBytes]byte
+	var tokBuf [MaxLineBytes]u8
+	inBlk := false
+	if vs.Lang != syntax.LangPlain {
+		var startScan usize = 0
+		if vs.ScrollRow > 4096 {
+			startScan = vs.ScrollRow - 4096
+		}
+		for r := startScan; r < vs.ScrollRow && r < totalLines; r++ {
+			ls := li.LineStart(r)
+			le := li.LineEnd(g, r)
+			ll := le - ls
+			if ll > MaxLineBytes {
+				ll = MaxLineBytes
+			}
+			_ = g.CopyRange(ls, ll, lineBuf[:ll])
+			inBlk = syntax.HighlightLine(vs.Lang, lineBuf[:ll], inBlk, tokBuf[:ll])
+		}
+	}
+
+	// Render visible editor rows
+	for sr := usize(0); sr < textRows; sr++ {
+		row := vs.ScrollRow + sr
+		fb.putStr("\x1b[0m")
+
+		if row >= totalLines {
+			// Tilde filler line (modern dim gutter)
+			fb.putStr("\x1b[48;2;30;30;46m\x1b[38;2;69;71;90m")
+			fb.putSpaces(gutter - 2)
+			fb.putStr("~ \x1b[K\r\n")
+			continue
+		}
+
+		isCurRow := row == vs.CursorRow
+		// Gutter background & line number
+		if isCurRow {
+			fb.putStr("\x1b[48;2;42;43;60m\x1b[38;2;249;226;175m")
+		} else {
+			fb.putStr("\x1b[48;2;30;30;46m\x1b[38;2;88;91;112m")
+		}
+		numW := gutter - 2
+		d := digitCount(row + 1)
+		if numW > d {
+			fb.putSpaces(numW - d)
+		}
+		fb.putUint(row + 1)
+		fb.putStr("  ")
+
+		// Copy line & compute syntax tokens
+		ls := li.LineStart(row)
+		le := li.LineEnd(g, row)
+		ll := le - ls
+		if ll > MaxLineBytes {
+			ll = MaxLineBytes
+		}
+		_ = g.CopyRange(ls, ll, lineBuf[:ll])
+		inBlk = syntax.HighlightLine(vs.Lang, lineBuf[:ll], inBlk, tokBuf[:ll])
+
+		// Mark search matches on this line (0=none, 1=match, 2=active match at cursor)
+		var matchMask [MaxLineBytes]u8
+		hasQuery := len(vs.PromptQuery) > 0 && vs.PromptMode == PromptSearch
+		if hasQuery && len(vs.PromptQuery) <= ll {
+			ql := len(vs.PromptQuery)
+			lim := ll - ql + 1
+			for p := usize(0); p < lim; p++ {
+				if matchAtSlice(lineBuf[:ll], p, vs.PromptQuery, vs.CaseSens) {
+					mk := u8(1)
+					if ls+p == vs.CursorPos {
+						mk = 2
+					}
+					for k := usize(0); k < ql; k++ {
+						if matchMask[p+k] < mk {
+							matchMask[p+k] = mk
+						}
+					}
+				}
+			}
+		}
+
+		// Render visible columns [ScrollCol, ScrollCol + textCols)
+		var lastBG u8 = 255
+		var lastTok u8 = 255
+		visCol := usize(0)
+		renderedCols := usize(0)
+		p := usize(0)
+		for step := usize(0); step < ll && p < ll && renderedCols < textCols; step++ {
+			b := lineBuf[p]
+			absPos := ls + p
+			tok := tokBuf[p]
+
+			// Determine background style: 0=base, 1=curRow, 2=selection, 3=search, 4=activeSearch, 5=bracket
+			bg := u8(0)
+			if isCurRow {
+				bg = 1
+			}
+			if vs.HasBracket && (absPos == vs.BracketA || absPos == vs.BracketB) {
+				bg = 5
+			}
+			if matchMask[p] == 1 {
+				bg = 3
+			} else if matchMask[p] == 2 {
+				bg = 4
+			}
+			if vs.HasSelection && absPos >= vs.SelStart && absPos < vs.SelEnd {
+				bg = 2
+			}
+
+			if b == '\t' {
+				w := tw
+				if tw != 0 {
+					w = tw - (visCol % tw)
+				}
+				for ti := usize(0); ti < w; ti++ {
+					if visCol >= vs.ScrollCol && renderedCols < textCols {
+						if bg != lastBG {
+							putCellBG(&fb, bg)
+							lastBG = bg
+						}
+						if tok != lastTok {
+							putTokFG(&fb, tok)
+							lastTok = tok
+						}
+						fb.putByte(' ')
+						renderedCols++
+					}
+					visCol++
+				}
+				p++
+				continue
+			}
+
+			cp, cl := g.UTF8DecodeAt(absPos)
+			if cl == 0 || p+cl > ll {
+				cl = 1
+			}
+			w := buffer.RuneWidth(cp)
+			if w == 0 {
+				w = 1
+			}
+			if visCol+w > vs.ScrollCol && renderedCols+w <= textCols {
+				if visCol < vs.ScrollCol {
+					// Wide char partially clipped at left edge
+					fb.putByte(' ')
+					renderedCols++
+				} else {
+					if bg != lastBG {
+						putCellBG(&fb, bg)
+						lastBG = bg
+						lastTok = 255 // bg change may also change fg contrast
+					}
+					if bg == 4 {
+						if lastTok != 250 {
+							fb.putStr("\x1b[38;2;17;17;27m") // dark text on bright search highlight
+							lastTok = 250
+						}
+					} else if tok != lastTok {
+						putTokFG(&fb, tok)
+						lastTok = tok
+					}
+					if b < 0x20 || b == 0x7F {
+						fb.putByte('^')
+					} else {
+						fb.putBytes(lineBuf[p : p+cl])
+					}
+					renderedCols += w
+				}
+			}
+			visCol += w
+			p += cl
+		}
+
+		// Clear remainder of line with row background
+		if isCurRow {
+			fb.putStr("\x1b[48;2;42;43;60m\x1b[K\r\n")
+		} else {
+			fb.putStr("\x1b[48;2;30;30;46m\x1b[K\r\n")
+		}
+	}
+
+	// Status bar (row ScreenRows - 1)
+	fb.putStr("\x1b[0m\x1b[48;2;49;50;68m\x1b[38;2;205;214;244m")
+	var leftBuf [256]byte
+	lb := FrameBuf{buf: leftBuf[:], pos: 0}
+	lb.putStr(" ")
+	if len(vs.FileName) == 0 {
+		lb.putStr("[No Name]")
+	} else {
+		lb.putBytes(vs.FileName)
+	}
+	if vs.Dirty {
+		lb.putStr(" [+]")
+	}
+	lb.putStr("  ")
+	lb.putStr(syntax.LangName(vs.Lang))
+	if vs.HasSelection && vs.SelEnd > vs.SelStart {
+		lb.putStr("  Sel ")
+		lb.putUint(vs.SelEnd - vs.SelStart)
+		lb.putStr("B")
+	}
+
+	var rightBuf [160]byte
+	rb := FrameBuf{buf: rightBuf[:], pos: 0}
+	rb.putStr("Ln ")
+	rb.putUint(vs.CursorRow + 1)
+	rb.putStr(", Col ")
+	rb.putUint(vs.CursorCol + 1)
+	rb.putStr("  ")
+	if totalLines > 0 {
+		pct := ((vs.CursorRow + 1) * 100) / totalLines
+		rb.putUint(pct)
+		rb.putStr("%")
+	}
+	rb.putStr("  UTF-8 ")
+
+	leftLen := lb.pos
+	rightLen := rb.pos
+	if leftLen > vs.ScreenCols {
+		leftLen = vs.ScreenCols
+	}
+	fb.putBytes(leftBuf[:leftLen])
+	if leftLen+rightLen <= vs.ScreenCols {
+		fb.putSpaces(vs.ScreenCols - leftLen - rightLen)
+		fb.putBytes(rightBuf[:rightLen])
+	} else if leftLen < vs.ScreenCols {
+		fb.putSpaces(vs.ScreenCols - leftLen)
+	}
+	fb.putStr("\x1b[K\r\n")
+
+	// Prompt / message bar (row ScreenRows)
+	fb.putStr("\x1b[0m\x1b[48;2;24;24;37m\x1b[38;2;166;173;200m")
+	var promptCursorCol usize = 0
+	if vs.PromptMode == PromptSearch {
+		fb.putStr(" Find: ")
+		fb.putStr("\x1b[38;2;205;214;244m")
+		fb.putBytes(vs.PromptQuery)
+		promptCursorCol = 7 + len(vs.PromptQuery)
+		fb.putStr("\x1b[38;2;166;173;200m  [")
+		fb.putUint(vs.SearchCurIdx)
+		fb.putStr("/")
+		fb.putUint(vs.SearchTotal)
+		fb.putStr("]  Enter=Next  Up/Down=Prev/Next  Esc=Done")
+	} else if vs.PromptMode == PromptGoto {
+		fb.putStr(" Go to line: ")
+		fb.putStr("\x1b[38;2;205;214;244m")
+		fb.putBytes(vs.PromptQuery)
+		promptCursorCol = 13 + len(vs.PromptQuery)
+		fb.putStr("\x1b[38;2;166;173;200m  (Enter=Jump  Esc=Cancel)")
+	} else if vs.PromptMode == PromptSaveAs {
+		fb.putStr(" Save as: ")
+		fb.putStr("\x1b[38;2;205;214;244m")
+		fb.putBytes(vs.PromptQuery)
+		promptCursorCol = 10 + len(vs.PromptQuery)
+		fb.putStr("\x1b[38;2;166;173;200m  (Enter=Save  Esc=Cancel)")
+	} else if len(vs.StatusMsg) > 0 {
+		fb.putStr(" ")
+		fb.putBytes(vs.StatusMsg)
+	} else {
+		fb.putStr(" ^S Save  ^Z Undo  ^Y Redo  ^F Find  ^G Line  ^C/^X/^V Copy/Cut/Paste  ^Q Quit")
+	}
+	fb.putStr("\x1b[K")
+
+	// Position terminal cursor
+	var curY usize = 1
+	var curX usize = 1
+	if vs.PromptMode != PromptNone {
+		curY = vs.ScreenRows
+		curX = promptCursorCol + 1
+	} else {
+		if vs.CursorRow >= vs.ScrollRow {
+			curY = (vs.CursorRow - vs.ScrollRow) + 1
+		}
+		if curY > textRows {
+			curY = textRows
+		}
+		if vs.CursorCol >= vs.ScrollCol {
+			curX = gutter + (vs.CursorCol - vs.ScrollCol) + 1
+		} else {
+			curX = gutter + 1
+		}
+	}
+	if curX > vs.ScreenCols {
+		curX = vs.ScreenCols
+	}
+	fb.putStr("\x1b[")
+	fb.putUint(curY)
+	fb.putStr(";")
+	fb.putUint(curX)
+	fb.putStr("H\x1b[?25h\x1b[?2026l")
+	return fb.pos
+}
+
+func putCellBG(fb *FrameBuf, bg u8) {
+	if bg == 1 {
+		fb.putStr("\x1b[48;2;42;43;60m") // subtle current line
+	} else if bg == 2 {
+		fb.putStr("\x1b[48;2;69;71;90m") // selection
+	} else if bg == 3 {
+		fb.putStr("\x1b[48;2;88;75;50m") // other search match
+	} else if bg == 4 {
+		fb.putStr("\x1b[48;2;249;226;175m") // active search match (bright yellow)
+	} else if bg == 5 {
+		fb.putStr("\x1b[48;2;88;91;112m") // matching bracket
+	} else {
+		fb.putStr("\x1b[48;2;30;30;46m") // Catppuccin Mocha base
+	}
+}
