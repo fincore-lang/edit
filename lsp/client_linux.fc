@@ -1,0 +1,406 @@
+// Package lsp — Zero-libc Linux child-process transport for `finc lsp` over
+// raw Linux syscalls (`pipe2`, `fork`, `dup2`, `execve`, `getcwd`, `access`,
+// non-blocking `read`/`write`, `kill`, `wait4`).
+package lsp on linux with Env, Syscall, Div, Unsafe
+
+const (
+	SysRead     u64 = 0
+	SysWrite    u64 = 1
+	SysClose    u64 = 3
+	SysPoll     u64 = 7
+	SysDup2     u64 = 33
+	SysFork     u64 = 57
+	SysExecve   u64 = 59
+	SysExit     u64 = 60
+	SysWait4    u64 = 61
+	SysKill     u64 = 62
+	SysFcntl    u64 = 72
+	SysGetcwd   u64 = 79
+	SysAccess   u64 = 21
+	SysPipe2    u64 = 293
+
+	FSetFl      u64 = 4
+	ONonBlock   u64 = 0x800
+	OCloexec    u64 = 0x80000
+	XOk         u64 = 1
+	SigTerm     u64 = 15
+	ErrIntr     i64 = 4
+	ErrAgain    i64 = 11
+)
+
+type Client struct {
+	Active     bool
+	Pid        i64
+	InFD       i32 // write end -> child stdin
+	OutFD      i32 // read end  <- child stdout
+	NextID     i64
+	DocVersion u64
+	HoverReqID i64
+	DefReqID   i64
+
+	URI    [600]byte
+	URILen usize
+
+	RxBuf [65536]byte
+	RxLen usize
+}
+
+func makeCPath(dst []byte, src const []byte) bool {
+	if len(src) == 0 || len(src)+1 > len(dst) {
+		return false
+	}
+	for i := usize(0); i < len(src); i++ {
+		dst[i] = src[i]
+	}
+	dst[len(src)] = 0
+	return true
+}
+
+func isExecutable(sys Syscall, path const []byte) bool with Unsafe {
+	var cpath [512]byte
+	if !makeCPath(cpath[:], path) {
+		return false
+	}
+	var ret i64 = 0
+	unsafe {
+		ret = sys.Raw6(SysAccess, ptrAddr(&cpath[0]), XOk, 0, 0, 0, 0)
+	}
+	return ret == 0
+}
+
+// FindFincBinary locates `finc` in explicit override, local dev dirs, or $PATH.
+func FindFincBinary(sys Syscall, env Env, overridePath const []byte, out []byte) (usize, bool) with Unsafe {
+	if len(overridePath) > 0 && isExecutable(sys, overridePath) {
+		n := putBytes(out, 0, overridePath)
+		return n, true
+	}
+	// Check common workspace relative locations first
+	local1 := strView("./bin/finc")
+	if isExecutable(sys, local1) {
+		return putBytes(out, 0, local1), true
+	}
+	local2 := strView("../finc/bin/finc")
+	if isExecutable(sys, local2) {
+		return putBytes(out, 0, local2), true
+	}
+	// Search $PATH
+	pathVal, hasPath := env.GetEnv("PATH")
+	if hasPath {
+		pb := strView(pathVal)
+		start := usize(0)
+		for i := usize(0); i <= len(pb); i++ {
+			if i == len(pb) || pb[i] == ':' {
+				if i > start {
+					var cand [512]byte
+					cp := putBytes(cand[:], 0, pb[start:i])
+					if cp > 0 && cand[cp-1] != '/' {
+						cp = putStr(cand[:], cp, "/")
+					}
+					cp = putStr(cand[:], cp, "finc")
+					if isExecutable(sys, cand[:cp]) {
+						return putBytes(out, 0, cand[:cp]), true
+					}
+				}
+				start = i + 1
+			}
+		}
+	}
+	return 0, false
+}
+
+// BuildFileURI converts a relative or absolute path into `file:///abs/path`.
+func BuildFileURI(sys Syscall, path const []byte, out []byte) usize with Unsafe {
+	p := putStr(out, 0, "file://")
+	if len(path) > 0 && path[0] == '/' {
+		return putBytes(out, p, path)
+	}
+	var cwd [512]byte
+	var ret i64 = 0
+	unsafe {
+		ret = sys.Raw6(SysGetcwd, ptrAddr(&cwd[0]), u64(len(cwd)), 0, 0, 0, 0)
+	}
+	if ret > 0 {
+		cl := usize(0)
+		for cl < len(cwd) && cwd[cl] != 0 {
+			cl++
+		}
+		p = putBytes(out, p, cwd[:cl])
+		if cl > 0 && cwd[cl-1] != '/' {
+			p = putStr(out, p, "/")
+		}
+	}
+	// Strip leading "./"
+	src := path
+	if len(src) >= 2 && src[0] == '.' && src[1] == '/' {
+		src = src[2:]
+	}
+	return putBytes(out, p, src)
+}
+
+func writeAllFD(sys Syscall, fd i32, data const []byte) bool with Div, Unsafe {
+	pos := usize(0)
+	for pos < len(data) {
+		var ret i64 = 0
+		unsafe {
+			ret = sys.Raw6(SysWrite, u64(fd), slicePtr(data[pos:]), u64(len(data)-pos), 0, 0, 0)
+		}
+		if ret < 0 {
+			errno := -ret
+			if errno == ErrIntr || errno == ErrAgain {
+				continue
+			}
+			return false
+		}
+		if ret == 0 {
+			return false
+		}
+		pos += usize(ret)
+	}
+	return true
+}
+
+func getI32LE(b const []byte, off usize) i32 {
+	v := u32(b[off]) | (u32(b[off+1]) << 8) | (u32(b[off+2]) << 16) | (u32(b[off+3]) << 24)
+	return i32(v)
+}
+
+// Start spawns `<fincBin> lsp` connected via pipes and sends initialize + initialized.
+func (c *Client) Start(sys Syscall, env Env, fincBin const []byte, filePath const []byte) bool with Div, Unsafe {
+	c.Active = false
+	c.InFD = -1
+	c.OutFD = -1
+	c.NextID = 1
+	c.DocVersion = 1
+	c.RxLen = 0
+
+	var binC [512]byte
+	if !makeCPath(binC[:], fincBin) {
+		return false
+	}
+	var argLsp [8]byte
+	argLsp[0] = 'l'
+	argLsp[1] = 's'
+	argLsp[2] = 'p'
+	argLsp[3] = 0
+
+	// Build minimal envp with PATH and HOME so finc lsp can resolve modules/cache
+	var envPath [512]byte
+	var envHome [256]byte
+	var envp [3]u64
+	envCnt := usize(0)
+	if pv, ok := env.GetEnv("PATH"); ok {
+		ep := putStr(envPath[:], 0, "PATH=")
+		ep = putBytes(envPath[:], ep, strView(pv))
+		if ep < len(envPath) {
+			envPath[ep] = 0
+			envp[envCnt] = ptrAddr(&envPath[0])
+			envCnt++
+		}
+	}
+	if hv, ok := env.GetEnv("HOME"); ok {
+		ep := putStr(envHome[:], 0, "HOME=")
+		ep = putBytes(envHome[:], ep, strView(hv))
+		if ep < len(envHome) {
+			envHome[ep] = 0
+			envp[envCnt] = ptrAddr(&envHome[0])
+			envCnt++
+		}
+	}
+	envp[envCnt] = 0
+
+	var argv [3]u64
+	argv[0] = ptrAddr(&binC[0])
+	argv[1] = ptrAddr(&argLsp[0])
+	argv[2] = 0
+
+	var inPipe [8]byte
+	var outPipe [8]byte
+	var r1 i64 = 0
+	var r2 i64 = 0
+	unsafe {
+		r1 = sys.Raw6(SysPipe2, ptrAddr(&inPipe[0]), OCloexec, 0, 0, 0, 0)
+		r2 = sys.Raw6(SysPipe2, ptrAddr(&outPipe[0]), OCloexec, 0, 0, 0, 0)
+	}
+	if r1 < 0 || r2 < 0 {
+		return false
+	}
+	inRd := getI32LE(inPipe[:], 0)
+	inWr := getI32LE(inPipe[:], 4)
+	outRd := getI32LE(outPipe[:], 0)
+	outWr := getI32LE(outPipe[:], 4)
+
+	var pid i64 = 0
+	unsafe {
+		pid = sys.Raw6(SysFork, 0, 0, 0, 0, 0, 0)
+	}
+	if pid < 0 {
+		unsafe {
+			_ = sys.Raw6(SysClose, u64(inRd), 0, 0, 0, 0, 0)
+			_ = sys.Raw6(SysClose, u64(inWr), 0, 0, 0, 0, 0)
+			_ = sys.Raw6(SysClose, u64(outRd), 0, 0, 0, 0, 0)
+			_ = sys.Raw6(SysClose, u64(outWr), 0, 0, 0, 0, 0)
+		}
+		return false
+	}
+	if pid == 0 {
+		// Child process: wire stdin/stdout to pipes, redirect stderr to /dev/null via close
+		unsafe {
+			_ = sys.Raw6(SysDup2, u64(inRd), 0, 0, 0, 0, 0)
+			_ = sys.Raw6(SysDup2, u64(outWr), 1, 0, 0, 0, 0)
+			_ = sys.Raw6(SysClose, 2, 0, 0, 0, 0, 0)
+			_ = sys.Raw6(SysExecve, ptrAddr(&binC[0]), ptrAddr(&argv[0]), ptrAddr(&envp[0]), 0, 0, 0)
+			_ = sys.Raw6(SysExit, 127, 0, 0, 0, 0, 0)
+		}
+	}
+
+	// Parent process
+	unsafe {
+		_ = sys.Raw6(SysClose, u64(inRd), 0, 0, 0, 0, 0)
+		_ = sys.Raw6(SysClose, u64(outWr), 0, 0, 0, 0, 0)
+		// Make outRd non-blocking so UI loop never stalls
+		_ = sys.Raw6(SysFcntl, u64(outRd), FSetFl, ONonBlock, 0, 0, 0)
+	}
+	c.Pid = pid
+	c.InFD = inWr
+	c.OutFD = outRd
+	c.Active = true
+	c.URILen = BuildFileURI(sys, filePath, c.URI[:])
+
+	// Send initialize + initialized
+	var rootURI [600]byte
+	ruLen := BuildFileURI(sys, strView("."), rootURI[:])
+	var frame [1200]byte
+	n1 := BuildInitialize(c.NextID, rootURI[:ruLen], frame[:])
+	c.NextID++
+	if !writeAllFD(sys, c.InFD, frame[:n1]) {
+		c.Stop(sys)
+		return false
+	}
+	n2 := BuildInitialized(frame[:])
+	_ = writeAllFD(sys, c.InFD, frame[:n2])
+	return true
+}
+
+func (c *Client) Stop(sys Syscall) with Div, Unsafe {
+	if !c.Active {
+		return
+	}
+	c.Active = false
+	var frame [256]byte
+	n1 := BuildShutdown(c.NextID, frame[:])
+	c.NextID++
+	_ = writeAllFD(sys, c.InFD, frame[:n1])
+	n2 := BuildExit(frame[:])
+	_ = writeAllFD(sys, c.InFD, frame[:n2])
+	unsafe {
+		_ = sys.Raw6(SysClose, u64(c.InFD), 0, 0, 0, 0, 0)
+		_ = sys.Raw6(SysClose, u64(c.OutFD), 0, 0, 0, 0, 0)
+		if c.Pid > 0 {
+			_ = sys.Raw6(SysKill, u64(c.Pid), SigTerm, 0, 0, 0, 0)
+			var st i32 = 0
+			_ = sys.Raw6(SysWait4, u64(c.Pid), ptrAddr(&st), 0, 0, 0, 0)
+		}
+	}
+	c.InFD = -1
+	c.OutFD = -1
+	c.Pid = 0
+}
+
+func (c *Client) SendDidOpen(sys Syscall, part1 const []byte, part2 const []byte, scratch []byte, out []byte) with Div, Unsafe {
+	if !c.Active {
+		return
+	}
+	n := BuildDidOpen(c.URI[:c.URILen], c.DocVersion, part1, part2, scratch, out)
+	if !writeAllFD(sys, c.InFD, out[:n]) {
+		c.Stop(sys)
+	}
+}
+
+func (c *Client) SendDidChange(sys Syscall, part1 const []byte, part2 const []byte, scratch []byte, out []byte) with Div, Unsafe {
+	if !c.Active {
+		return
+	}
+	c.DocVersion++
+	n := BuildDidChange(c.URI[:c.URILen], c.DocVersion, part1, part2, scratch, out)
+	if !writeAllFD(sys, c.InFD, out[:n]) {
+		c.Stop(sys)
+	}
+}
+
+func (c *Client) SendDidSave(sys Syscall) with Div, Unsafe {
+	if !c.Active {
+		return
+	}
+	var frame [1200]byte
+	n := BuildDidSave(c.URI[:c.URILen], frame[:])
+	_ = writeAllFD(sys, c.InFD, frame[:n])
+}
+
+func (c *Client) RequestHover(sys Syscall, line0 usize, col0 usize) with Div, Unsafe {
+	if !c.Active {
+		return
+	}
+	id := c.NextID
+	c.NextID++
+	c.HoverReqID = id
+	var frame [1200]byte
+	n := BuildPosRequest(id, "textDocument/hover", c.URI[:c.URILen], line0, col0, frame[:])
+	_ = writeAllFD(sys, c.InFD, frame[:n])
+}
+
+func (c *Client) RequestDefinition(sys Syscall, line0 usize, col0 usize) with Div, Unsafe {
+	if !c.Active {
+		return
+	}
+	id := c.NextID
+	c.NextID++
+	c.DefReqID = id
+	var frame [1200]byte
+	n := BuildPosRequest(id, "textDocument/definition", c.URI[:c.URILen], line0, col0, frame[:])
+	_ = writeAllFD(sys, c.InFD, frame[:n])
+}
+
+// ReadAvailable drains non-blocking bytes from child stdout into RxBuf.
+func (c *Client) ReadAvailable(sys Syscall) bool with Div, Unsafe {
+	if !c.Active || c.OutFD < 0 {
+		return false
+	}
+	gotAny := false
+	for c.RxLen < len(c.RxBuf) {
+		var ret i64 = 0
+		unsafe {
+			ret = sys.Raw6(SysRead, u64(c.OutFD), slicePtr(c.RxBuf[c.RxLen:]), u64(len(c.RxBuf)-c.RxLen), 0, 0, 0)
+		}
+		if ret > 0 {
+			c.RxLen += usize(ret)
+			gotAny = true
+			continue
+		}
+		if ret == 0 {
+			c.Stop(sys)
+			break
+		}
+		errno := -ret
+		if errno == ErrIntr {
+			continue
+		}
+		break // EAGAIN
+	}
+	return gotAny
+}
+
+// NextMessage extracts and parses one complete JSON-RPC message from RxBuf.
+func (c *Client) NextMessage(dl *DiagList, out *ParsedMsg) bool {
+	bStart, bLen, consumed, ok := TryExtractFrame(c.RxBuf[:c.RxLen])
+	if !ok {
+		return false
+	}
+	ParseMessage(c.RxBuf[bStart:bStart+bLen], c.HoverReqID, c.DefReqID, dl, out)
+	// Compact remaining bytes
+	rem := c.RxLen - consumed
+	for i := usize(0); i < rem; i++ {
+		c.RxBuf[i] = c.RxBuf[consumed+i]
+	}
+	c.RxLen = rem
+	return true
+}

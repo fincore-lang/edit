@@ -5,6 +5,7 @@ package main
 import (
 	"github.com/fincore-lang/edit/buffer"
 	"github.com/fincore-lang/edit/input"
+	"github.com/fincore-lang/edit/lsp"
 	"github.com/fincore-lang/edit/render"
 	"github.com/fincore-lang/edit/syntax"
 )
@@ -57,6 +58,20 @@ type Editor struct {
 	WantSave     bool
 	WantClipSync bool
 	NeedRedraw   bool
+
+	// Live FinCore LSP state
+	LspActive  bool
+	Diags      lsp.DiagList
+	HoverBuf   [lsp.MaxHoverLen]byte
+	HoverLen   usize
+	WantHover  bool
+	WantDef    bool
+	HoverLine  usize
+	HoverCol   usize
+	DefLine    usize
+	DefCol     usize
+	LspSyncVer u64
+	IdleTicks  u32
 }
 
 func (ed *Editor) InitDefaults(rows usize, cols usize) {
@@ -82,6 +97,15 @@ func (ed *Editor) InitDefaults(rows usize, cols usize) {
 	ed.WantSave = false
 	ed.WantClipSync = false
 	ed.NeedRedraw = true
+	ed.LspActive = false
+	ed.Diags.Count = 0
+	ed.Diags.ErrCount = 0
+	ed.Diags.WrnCount = 0
+	ed.HoverLen = 0
+	ed.WantHover = false
+	ed.WantDef = false
+	ed.LspSyncVer = 0
+	ed.IdleTicks = 0
 	ed.Lines.Sync(&ed.Buf)
 }
 
@@ -237,9 +261,148 @@ func (ed *Editor) Render(outBuf []byte) usize {
 		SearchCurIdx: ed.SearchIdx,
 		CaseSens:     false,
 		StatusMsg:    ed.StatusBuf[:ed.StatusLen],
+		LspActive:    ed.LspActive,
+		HasDiags:     ed.Diags.Count > 0,
+		Diags:        &ed.Diags,
+		HoverText:    ed.HoverBuf[:ed.HoverLen],
 	}
 	ed.NeedRedraw = false
 	return render.RenderFrame(&ed.Buf, &ed.Lines, &vs, outBuf)
+}
+
+// JumpDiagnostic moves cursor to the next (dir > 0) or previous (dir < 0) LSP diagnostic.
+func (ed *Editor) JumpDiagnostic(dir i32) {
+	if ed.Diags.Count == 0 {
+		ed.SetStatusStr("No diagnostics")
+		return
+	}
+	ed.Lines.Sync(&ed.Buf)
+	curRow, curCol := ed.Lines.OffsetToRowCol(ed.Cursor)
+	best := usize(0)
+	found := false
+	if dir >= 0 {
+		for i := usize(0); i < ed.Diags.Count; i++ {
+			d := ed.Diags.Items[i]
+			if d.Line > curRow || (d.Line == curRow && d.StartCol > curCol) {
+				if !found || d.Line < ed.Diags.Items[best].Line || (d.Line == ed.Diags.Items[best].Line && d.StartCol < ed.Diags.Items[best].StartCol) {
+					best = i
+					found = true
+				}
+			}
+		}
+		if !found {
+			// Wrap around to earliest diagnostic
+			for i := usize(0); i < ed.Diags.Count; i++ {
+				d := ed.Diags.Items[i]
+				if !found || d.Line < ed.Diags.Items[best].Line || (d.Line == ed.Diags.Items[best].Line && d.StartCol < ed.Diags.Items[best].StartCol) {
+					best = i
+					found = true
+				}
+			}
+		}
+	} else {
+		for i := usize(0); i < ed.Diags.Count; i++ {
+			d := ed.Diags.Items[i]
+			if d.Line < curRow || (d.Line == curRow && d.StartCol < curCol) {
+				if !found || d.Line > ed.Diags.Items[best].Line || (d.Line == ed.Diags.Items[best].Line && d.StartCol > ed.Diags.Items[best].StartCol) {
+					best = i
+					found = true
+				}
+			}
+		}
+		if !found {
+			for i := usize(0); i < ed.Diags.Count; i++ {
+				d := ed.Diags.Items[i]
+				if !found || d.Line > ed.Diags.Items[best].Line || (d.Line == ed.Diags.Items[best].Line && d.StartCol > ed.Diags.Items[best].StartCol) {
+					best = i
+					found = true
+				}
+			}
+		}
+	}
+	if found {
+		d := ed.Diags.Items[best]
+		ls := ed.Lines.LineStart(d.Line)
+		le := ed.Lines.LineEnd(&ed.Buf, d.Line)
+		pos := ls + d.StartCol
+		if pos > le {
+			pos = le
+		}
+		ed.Cursor = pos
+		ed.HasAnchor = false
+		ed.HasDesired = false
+		ed.HoverLen = 0
+		ed.StatusLen = 0
+		ed.EnsureVisible()
+	}
+}
+
+func endsWithPath(full const []byte, tail const []byte) bool {
+	if len(tail) == 0 || len(full) < len(tail) {
+		return false
+	}
+	off := len(full) - len(tail)
+	for i := usize(0); i < len(tail); i++ {
+		if full[off+i] != tail[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// ApplyLspMsg updates diagnostics, hover popup, or cursor position from an LSP message.
+func (ed *Editor) ApplyLspMsg(msg *lsp.ParsedMsg) {
+	if msg.Kind == lsp.MsgDiagnostics {
+		ed.NeedRedraw = true
+		return
+	}
+	if msg.Kind == lsp.MsgHover {
+		if msg.HasVal && msg.HoverLen > 0 {
+			n := msg.HoverLen
+			if n > lsp.MaxHoverLen {
+				n = lsp.MaxHoverLen
+			}
+			for i := usize(0); i < n; i++ {
+				ed.HoverBuf[i] = msg.Hover[i]
+			}
+			ed.HoverLen = n
+		} else {
+			ed.HoverLen = 0
+			ed.SetStatusStr("No hover info at cursor")
+		}
+		ed.NeedRedraw = true
+		return
+	}
+	if msg.Kind == lsp.MsgDefinition {
+		if !msg.HasVal {
+			ed.SetStatusStr("No definition found")
+			ed.NeedRedraw = true
+			return
+		}
+		// Jump directly if definition is in the current file
+		if endsWithPath(msg.DefPath[:msg.DefPathLen], ed.FileName[:ed.FileNameLen]) {
+			ed.Lines.Sync(&ed.Buf)
+			ls := ed.Lines.LineStart(msg.DefLine)
+			le := ed.Lines.LineEnd(&ed.Buf, msg.DefLine)
+			pos := ls + msg.DefCol
+			if pos > le {
+				pos = le
+			}
+			ed.Cursor = pos
+			ed.HasAnchor = false
+			ed.HasDesired = false
+			ed.HoverLen = 0
+			ed.EnsureVisible()
+			var sb [96]byte
+			sn := formatTo(sb[:], "Jumped to definition at Ln %d, Col %d", u64(msg.DefLine+1), u64(msg.DefCol+1))
+			ed.SetStatus(sb[:sn])
+		} else {
+			var sb [192]byte
+			sn := formatTo(sb[:], "Definition: %s:%d:%d", msg.DefPath[:msg.DefPathLen], u64(msg.DefLine+1), u64(msg.DefCol+1))
+			ed.SetStatus(sb[:sn])
+		}
+		ed.NeedRedraw = true
+	}
 }
 
 func (ed *Editor) copyToClipboard(start usize, count usize) {
@@ -629,8 +792,11 @@ func (ed *Editor) HandleEvent(ev input.Event) {
 		return
 	}
 
-	// Clear transient status message on active editing
+	// Clear transient status message & hover popup on active editing
 	ed.StatusLen = 0
+	if !(ev.Kind == input.EvKey && (ev.Mods&input.ModAlt) != 0 && ev.Key == 'k') {
+		ed.HoverLen = 0
+	}
 
 	// Printable UTF-8 character
 	if ev.Kind == input.EvChar && ev.TextLen > 0 {
@@ -804,7 +970,7 @@ func (ed *Editor) HandleEvent(ev input.Event) {
 		}
 	}
 
-	// --- Alt+Up / Alt+Down: Move line ---
+	// --- Alt shortcuts: Move line, LSP Hover (Alt+K), Go to Def (Alt+G), Next/Prev Diag (Alt+N/P) ---
 	if alt && !ctrl {
 		if ev.Key == input.KeyUp {
 			ed.moveLine(-1)
@@ -816,6 +982,56 @@ func (ed *Editor) HandleEvent(ev input.Event) {
 			ed.EnsureVisible()
 			return
 		}
+		if ev.Key == 'k' {
+			if ed.HoverLen > 0 {
+				ed.HoverLen = 0
+				return
+			}
+			if !ed.LspActive {
+				ed.SetStatusStr("LSP inactive (open a .fc file with finc installed)")
+				return
+			}
+			ed.Lines.Sync(&ed.Buf)
+			r, c := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ed.HoverLine = r
+			ed.HoverCol = c
+			ed.WantHover = true
+			return
+		}
+		if ev.Key == 'g' {
+			if !ed.LspActive {
+				ed.SetStatusStr("LSP inactive (open a .fc file with finc installed)")
+				return
+			}
+			ed.Lines.Sync(&ed.Buf)
+			r, c := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ed.DefLine = r
+			ed.DefCol = c
+			ed.WantDef = true
+			return
+		}
+		if ev.Key == 'n' {
+			ed.JumpDiagnostic(1)
+			return
+		}
+		if ev.Key == 'p' {
+			ed.JumpDiagnostic(-1)
+			return
+		}
+	}
+
+	// F12 -> Go to Definition
+	if ev.Key == input.KeyF12 {
+		if !ed.LspActive {
+			ed.SetStatusStr("LSP inactive (open a .fc file with finc installed)")
+			return
+		}
+		ed.Lines.Sync(&ed.Buf)
+		r, c := ed.Lines.OffsetToRowCol(ed.Cursor)
+		ed.DefLine = r
+		ed.DefCol = c
+		ed.WantDef = true
+		return
 	}
 
 	// --- Editing keys ---

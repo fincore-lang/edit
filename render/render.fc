@@ -11,6 +11,7 @@ package render pure
 
 import (
 	"github.com/fincore-lang/edit/buffer"
+	"github.com/fincore-lang/edit/lsp"
 	"github.com/fincore-lang/edit/syntax"
 )
 
@@ -54,6 +55,11 @@ type ViewState struct {
 	CaseSens     bool
 
 	StatusMsg const []byte
+
+	LspActive bool
+	HasDiags  bool
+	Diags     const *lsp.DiagList
+	HoverText const []byte
 }
 
 type FrameBuf struct {
@@ -148,6 +154,10 @@ func putTokFG(fb *FrameBuf, tok u8) {
 		fb.putStr("\x1b[38;2;243;139;168m") // Red/Pink
 	} else if tok == syntax.TokHeading {
 		fb.putStr("\x1b[1;38;2;137;180;250m") // Bold Blue
+	} else if tok == syntax.TokBuiltin {
+		fb.putStr("\x1b[38;2;148;226;213m") // Teal (FinCore builtins)
+	} else if tok == syntax.TokFunc {
+		fb.putStr("\x1b[38;2;137;180;250m") // Blue (function calls)
 	} else {
 		fb.putStr("\x1b[38;2;205;214;244m") // Text
 	}
@@ -235,7 +245,19 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 		}
 
 		isCurRow := row == vs.CursorRow
-		// Gutter background & line number
+		// Check highest-severity diagnostic on this row (0=none, 1=Error, 2=Warning, 3=Info)
+		var rowSev u8 = 0
+		if vs.HasDiags {
+			dl := vs.Diags
+			for di := usize(0); di < dl.Count; di++ {
+				if dl.Items[di].Line == row {
+					if rowSev == 0 || dl.Items[di].Severity < rowSev {
+						rowSev = dl.Items[di].Severity
+					}
+				}
+			}
+		}
+		// Gutter background & line number + diagnostic marker
 		if isCurRow {
 			fb.putStr("\x1b[48;2;42;43;60m\x1b[38;2;249;226;175m")
 		} else {
@@ -247,7 +269,13 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 			fb.putSpaces(numW - d)
 		}
 		fb.putUint(row + 1)
-		fb.putStr("  ")
+		if rowSev == lsp.SevError {
+			fb.putStr("\x1b[38;2;243;139;168mE ")
+		} else if rowSev == lsp.SevWarning {
+			fb.putStr("\x1b[38;2;249;226;175mW ")
+		} else {
+			fb.putStr("  ")
+		}
 
 		// Copy line & compute syntax tokens
 		ls := li.LineStart(row)
@@ -258,6 +286,30 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 		}
 		_ = g.CopyRange(ls, ll, lineBuf[:ll])
 		inBlk = syntax.HighlightLine(vs.Lang, lineBuf[:ll], inBlk, tokBuf[:ll])
+
+		// Mark diagnostic spans on this line (0=none, 1=error, 2=warning)
+		var diagMask [MaxLineBytes]u8
+		if rowSev != 0 && vs.HasDiags {
+			dl := vs.Diags
+			for di := usize(0); di < dl.Count; di++ {
+				if dl.Items[di].Line == row {
+					sc := dl.Items[di].StartCol
+					ec := dl.Items[di].EndCol
+					if ec > ll {
+						ec = ll
+					}
+					if sc >= ll && ll > 0 {
+						sc = ll - 1
+						ec = ll
+					}
+					for k := sc; k < ec && k < MaxLineBytes; k++ {
+						if diagMask[k] == 0 || dl.Items[di].Severity < diagMask[k] {
+							diagMask[k] = dl.Items[di].Severity
+						}
+					}
+				}
+			}
+		}
 
 		// Mark search matches on this line (0=none, 1=match, 2=active match at cursor)
 		var matchMask [MaxLineBytes]u8
@@ -351,11 +403,21 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 						lastBG = bg
 						lastTok = 255 // bg change may also change fg contrast
 					}
+					dSev := diagMask[p]
+					if dSev != 0 {
+						fb.putStr("\x1b[4m")
+					}
 					if bg == 4 {
 						if lastTok != 250 {
 							fb.putStr("\x1b[38;2;17;17;27m") // dark text on bright search highlight
 							lastTok = 250
 						}
+					} else if dSev == lsp.SevError {
+						fb.putStr("\x1b[38;2;243;139;168m")
+						lastTok = 251
+					} else if dSev == lsp.SevWarning {
+						fb.putStr("\x1b[38;2;249;226;175m")
+						lastTok = 252
 					} else if tok != lastTok {
 						putTokFG(&fb, tok)
 						lastTok = tok
@@ -364,6 +426,9 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 						fb.putByte('^')
 					} else {
 						fb.putBytes(lineBuf[p : p+cl])
+					}
+					if dSev != 0 {
+						fb.putStr("\x1b[24m")
 					}
 					renderedCols += w
 				}
@@ -395,6 +460,17 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 	}
 	lb.putStr("  ")
 	lb.putStr(syntax.LangName(vs.Lang))
+	if vs.LspActive {
+		if vs.HasDiags && (vs.Diags.ErrCount > 0 || vs.Diags.WrnCount > 0) {
+			lb.putStr("  LSP ")
+			lb.putUint(vs.Diags.ErrCount)
+			lb.putStr("E ")
+			lb.putUint(vs.Diags.WrnCount)
+			lb.putStr("W")
+		} else {
+			lb.putStr("  LSP ok")
+		}
+	}
 	if vs.HasSelection && vs.SelEnd > vs.SelStart {
 		lb.putStr("  Sel ")
 		lb.putUint(vs.SelEnd - vs.SelStart)
@@ -458,9 +534,41 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 		fb.putStr(" ")
 		fb.putBytes(vs.StatusMsg)
 	} else {
-		fb.putStr(" ^S Save  ^Z Undo  ^Y Redo  ^F Find  ^G Line  ^C/^X/^V Copy/Cut/Paste  ^Q Quit")
+		// Show current-line LSP diagnostic automatically in bottom bar if present
+		shownDiag := false
+		if vs.HasDiags {
+			dl := vs.Diags
+			for di := usize(0); di < dl.Count; di++ {
+				if dl.Items[di].Line == vs.CursorRow {
+					if dl.Items[di].Severity == lsp.SevError {
+						fb.putStr(" \x1b[38;2;243;139;168m")
+					} else {
+						fb.putStr(" \x1b[38;2;249;226;175m")
+					}
+					if dl.Items[di].CodeLen > 0 {
+						fb.putBytes(dl.Items[di].Code[:usize(dl.Items[di].CodeLen)])
+						fb.putStr(": ")
+					}
+					fb.putBytes(dl.Items[di].Msg[:usize(dl.Items[di].MsgLen)])
+					shownDiag = true
+					break
+				}
+			}
+		}
+		if !shownDiag {
+			if vs.LspActive {
+				fb.putStr(" ^S Save  ^Z/^Y Undo  ^F Find  Alt+K Hover  F12 Def  Alt+N/P Diag  ^Q Quit")
+			} else {
+				fb.putStr(" ^S Save  ^Z Undo  ^Y Redo  ^F Find  ^G Line  ^C/^X/^V Copy/Cut/Paste  ^Q Quit")
+			}
+		}
 	}
 	fb.putStr("\x1b[K")
+
+	// Floating TrueColor Hover popup (Alt+K) positioned cleanly above or below cursor
+	if len(vs.HoverText) > 0 && vs.PromptMode == PromptNone && textRows >= 6 && vs.ScreenCols >= 30 {
+		renderHoverPopup(&fb, vs, textRows, gutter)
+	}
 
 	// Position terminal cursor
 	var curY usize = 1
@@ -506,4 +614,113 @@ func putCellBG(fb *FrameBuf, bg u8) {
 	} else {
 		fb.putStr("\x1b[48;2;30;30;46m") // Catppuccin Mocha base
 	}
+}
+
+func renderHoverPopup(fb *FrameBuf, vs *ViewState, textRows usize, gutter usize) {
+	// Split HoverText into up to 8 visible lines (stripping markdown backticks ```)
+	var lineStarts [8]usize
+	var lineLens [8]usize
+	nLines := usize(0)
+	maxW := usize(16)
+	ht := vs.HoverText
+	p := usize(0)
+	for step := usize(0); step < 32 && p < len(ht) && nLines < 8; step++ {
+		e := p
+		for s2 := usize(0); s2 < len(ht) && e < len(ht); s2++ {
+			if ht[e] == '\n' {
+				break
+			}
+			e++
+		}
+		ll := e - p
+		// Skip empty markdown code fences (```fincore / ```)
+		isFence := ll >= 3 && ht[p] == '`' && ht[p+1] == '`' && ht[p+2] == '`'
+		if !isFence && ll > 0 {
+			if ll > vs.ScreenCols-6 {
+				ll = vs.ScreenCols - 6
+			}
+			lineStarts[nLines] = p
+			lineLens[nLines] = ll
+			if ll > maxW {
+				maxW = ll
+			}
+			nLines++
+		}
+		p = e + 1
+	}
+	if nLines == 0 {
+		return
+	}
+	boxW := maxW + 4
+	if boxW > vs.ScreenCols {
+		boxW = vs.ScreenCols
+	}
+	boxH := nLines + 2
+	curY := usize(1)
+	if vs.CursorRow >= vs.ScrollRow {
+		curY = (vs.CursorRow - vs.ScrollRow) + 1
+	}
+	var topRow usize = 1
+	if curY+1+boxH <= textRows+1 {
+		topRow = curY + 1
+	} else if curY > boxH {
+		topRow = curY - boxH
+	}
+	var leftCol usize = gutter + 1
+	if vs.CursorCol >= vs.ScrollCol {
+		leftCol = gutter + (vs.CursorCol - vs.ScrollCol) + 1
+	}
+	if leftCol+boxW > vs.ScreenCols+1 {
+		if vs.ScreenCols+1 > boxW {
+			leftCol = vs.ScreenCols + 1 - boxW
+		} else {
+			leftCol = 1
+		}
+	}
+
+	// Top border
+	fb.putStr("\x1b[")
+	fb.putUint(topRow)
+	fb.putStr(";")
+	fb.putUint(leftCol)
+	fb.putStr("H\x1b[48;2;49;50;68m\x1b[38;2;137;180;250m+- Hover ")
+	remTop := usize(0)
+	if boxW > 10 {
+		remTop = boxW - 10
+	}
+	for k := usize(0); k < remTop; k++ {
+		fb.putByte('-')
+	}
+	fb.putByte('+')
+
+	// Body lines
+	for li := usize(0); li < nLines; li++ {
+		fb.putStr("\x1b[")
+		fb.putUint(topRow + 1 + li)
+		fb.putStr(";")
+		fb.putUint(leftCol)
+		fb.putStr("H\x1b[48;2;49;50;68m\x1b[38;2;137;180;250m| \x1b[38;2;205;214;244m")
+		ll := lineLens[li]
+		if ll > boxW-4 {
+			ll = boxW - 4
+		}
+		fb.putBytes(ht[lineStarts[li] : lineStarts[li]+ll])
+		if boxW > ll+4 {
+			fb.putSpaces(boxW - ll - 4)
+		}
+		fb.putStr(" \x1b[38;2;137;180;250m|")
+	}
+
+	// Bottom border
+	fb.putStr("\x1b[")
+	fb.putUint(topRow + 1 + nLines)
+	fb.putStr(";")
+	fb.putUint(leftCol)
+	fb.putStr("H\x1b[48;2;49;50;68m\x1b[38;2;137;180;250m+")
+	if boxW > 2 {
+		for k := usize(0); k < boxW-2; k++ {
+			fb.putByte('-')
+		}
+	}
+	fb.putStr("+\x1b[0m")
 }

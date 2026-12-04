@@ -29,6 +29,7 @@ const (
 	KeyPageDown  u16 = 12
 	KeyDelete    u16 = 13
 	KeyInsert    u16 = 14
+	KeyF12       u16 = 15
 	// Control letters use ASCII lowercase 'a'..'z' (97..122) with ModCtrl set!
 
 	MousePress     u8 = 1
@@ -270,6 +271,8 @@ func ParseNext(buf const []byte) (Event, usize) {
 					ev.Key = KeyPageUp
 				} else if p0 == 6 {
 					ev.Key = KeyPageDown
+				} else if p0 == 24 {
+					ev.Key = KeyF12
 				} else {
 					ev.Kind = EvNone
 				}

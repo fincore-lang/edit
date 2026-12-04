@@ -27,10 +27,12 @@ jobs:
           finc check --deny-warnings ./syntax
           finc check --deny-warnings ./input
           finc check --deny-warnings ./render
+          finc check --deny-warnings ./lsp
           finc check --deny-warnings .
           finc test -v ./buffer
           finc test -v ./syntax
           finc test -v ./input
+          finc test -v ./lsp
           finc test -v .
           finc build --deny-warnings -o /tmp/edit .
           /tmp/edit --version

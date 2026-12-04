@@ -151,15 +151,37 @@ func GetWinSize(sys Syscall) (usize, usize, bool) with Unsafe {
 
 // PollStdin waits up to `timeoutMs` ms for readable bytes on stdin (fd 0).
 func PollStdin(sys Syscall, timeoutMs i32) bool with Unsafe {
-	var pfd [8]byte
-	// fd = 0 (bytes 0..3), events = POLLIN (bytes 4..5), revents = 0 (bytes 6..7)
-	pfd[4] = byte(PollIn & 0xFF)
-	pfd[5] = byte((PollIn >> 8) & 0xFF)
+	inReady, _ := PollStdinOrFD(sys, -1, timeoutMs)
+	return inReady
+}
+
+// PollStdinOrFD waits up to `timeoutMs` ms for stdin (fd 0) and an optional
+// second fd (e.g. LSP child stdout), returning (stdinReady, extraReady).
+func PollStdinOrFD(sys Syscall, extraFD i32, timeoutMs i32) (bool, bool) with Unsafe {
+	var pfds [16]byte
+	// entry 0: fd = 0, events = POLLIN
+	pfds[4] = byte(PollIn & 0xFF)
+	pfds[5] = byte((PollIn >> 8) & 0xFF)
+	nfds := u64(1)
+	if extraFD >= 0 {
+		putU32LE(pfds[:], 8, u32(extraFD))
+		pfds[12] = byte(PollIn & 0xFF)
+		pfds[13] = byte((PollIn >> 8) & 0xFF)
+		nfds = 2
+	}
 	var ret i64 = 0
 	unsafe {
-		ret = sys.Raw6(SysPoll, ptrAddr(&pfd[0]), 1, u64(i64(timeoutMs)), 0, 0, 0)
+		ret = sys.Raw6(SysPoll, ptrAddr(&pfds[0]), nfds, u64(i64(timeoutMs)), 0, 0, 0)
 	}
-	return ret > 0
+	if ret <= 0 {
+		return false, false
+	}
+	r0 := getU16LE(pfds[:], 6)
+	r1 := u16(0)
+	if nfds == 2 {
+		r1 = getU16LE(pfds[:], 14)
+	}
+	return (r0 & u16(PollIn)) != 0, (r1 & (u16(PollIn) | 0x10)) != 0
 }
 
 // ReadStdin reads available input bytes from stdin into `dst`.

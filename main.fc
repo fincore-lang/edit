@@ -10,17 +10,20 @@ import (
 	"std/arena"
 	"github.com/fincore-lang/edit/buffer"
 	"github.com/fincore-lang/edit/input"
+	"github.com/fincore-lang/edit/lsp"
+	"github.com/fincore-lang/edit/syntax"
 	"github.com/fincore-lang/edit/term"
 )
 
 const (
-	EditVersion = "0.1.0"
+	EditVersion = "0.2.0"
 
 	SlabSizeBytes    usize = 16 * 1024 * 1024 // 16 MiB demand-paged virtual slab
 	TextBufBytes     usize = 8 * 1024 * 1024  // 8 MiB Gap Buffer
 	UndoPayloadBytes usize = 4 * 1024 * 1024  // 4 MiB Undo/Redo byte log
 	ClipBufBytes     usize = 1 * 1024 * 1024  // 1 MiB Clipboard
 	FrameBufBytes    usize = 512 * 1024       // 512 KiB single-write ANSI frame
+	LspScratchBytes  usize = 256 * 1024       // 256 KiB LSP JSON-RPC encode buffer
 	MaxLineCount     usize = 131072           // 131K indexed lines
 )
 
@@ -79,22 +82,45 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 	var fileArg [MaxFileNameLen]byte
 	fileArgLen := usize(0)
 	var startLine usize = 0
+	var lspOverride [256]byte
+	lspOverrideLen := usize(0)
+	disableLsp := false
 
 	argc := env.ArgsCount()
 	for i := usize(1); i < argc; i++ {
 		a := strView(env.Arg(i))
 		if strEqBytes(a, "--version") || strEqBytes(a, "-v") {
-			return io.WriteStdout("fincore-edit v" + EditVersion + " (zero-GC, zero-libc, pure FinCore)\n")
+			return io.WriteStdout("fincore-edit v" + EditVersion + " (zero-GC, zero-libc, FinCore LSP)\n")
+		}
+		if strEqBytes(a, "--no-lsp") {
+			disableLsp = true
+			continue
+		}
+		if strEqBytes(a, "--lsp") && i+1 < argc {
+			i++
+			lp := strView(env.Arg(i))
+			ln := len(lp)
+			if ln > len(lspOverride) {
+				ln = len(lspOverride)
+			}
+			for k := usize(0); k < ln; k++ {
+				lspOverride[k] = lp[k]
+			}
+			lspOverrideLen = ln
+			continue
 		}
 		if strEqBytes(a, "--help") || strEqBytes(a, "-h") {
 			return io.WriteStdout(
-				"fincore-edit v" + EditVersion + " — modern zero-libc terminal text editor\n\n" +
-					"Usage: edit [file[:line]]\n\n" +
+				"fincore-edit v" + EditVersion + " — modern zero-libc terminal text editor with FinCore LSP\n\n" +
+					"Usage: edit [--lsp <finc-path>] [--no-lsp] [file[:line]]\n\n" +
 					"Shortcuts:\n" +
 					"  Ctrl+S          Atomic save (fdatasync + rename)\n" +
 					"  Ctrl+Z / Ctrl+Y Undo / Redo\n" +
 					"  Ctrl+F          Live incremental search\n" +
 					"  Ctrl+G          Go to line\n" +
+					"  Alt+K           LSP Hover popup (type & effects at cursor)\n" +
+					"  F12 / Alt+G     LSP Go to Definition\n" +
+					"  Alt+N / Alt+P   Next / Previous LSP diagnostic\n" +
 					"  Ctrl+C / X / V  Copy / Cut / Paste (+ OSC 52 clipboard)\n" +
 					"  Ctrl+A / D / K  Select all / Duplicate line / Delete line\n" +
 					"  Alt+Up / Down   Move line up / down\n" +
@@ -124,6 +150,8 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 		undoPay := sa.AllocBytes(UndoPayloadBytes)?
 		clipBacking := sa.AllocBytes(ClipBufBytes)?
 		frameBuf := sa.AllocBytes(FrameBufBytes)?
+		lspScratch := sa.AllocBytes(LspScratchBytes)?
+		lspOut := sa.AllocBytes(LspScratchBytes)?
 
 		// Static line index & undo op slots carved safely from heapless stack/slab
 		var lineStarts [MaxLineCount]u32
@@ -161,6 +189,20 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 			ed.SetStatusStr("fincore-edit v" + EditVersion + " — Ctrl+S Save  Ctrl+F Find  Ctrl+Q Quit")
 		}
 
+		// Start live `finc lsp` automatically when editing FinCore (.fc) files
+		var lspCli lsp.Client
+		if !disableLsp && ed.Lang == syntax.LangFinCore && ed.FileNameLen > 0 {
+			var fincPath [512]byte
+			if fpLen, okF := lsp.FindFincBinary(sys, env, lspOverride[:lspOverrideLen], fincPath[:]); okF {
+				if lspCli.Start(sys, env, fincPath[:fpLen], ed.FileName[:ed.FileNameLen]) {
+					ed.LspActive = true
+					ed.LspSyncVer = ed.Buf.Version()
+					lspCli.SendDidOpen(sys, ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
+				}
+			}
+		}
+		defer lspCli.Stop(sys)
+
 		var tty term.TTY
 		if rawErr := tty.EnterRaw(sys); rawErr != 0 {
 			var emsg [128]byte
@@ -171,6 +213,7 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 		defer tty.Restore(sys)
 
 		var inBuf [2048]byte
+		var lspMsg lsp.ParsedMsg
 		for !ed.WantQuit {
 			// Check terminal resize
 			nr, nc, okW := term.GetWinSize(sys)
@@ -187,9 +230,39 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 				}
 			}
 
-			if !term.PollStdin(sys, 50) {
+			lspFD := i32(-1)
+			if lspCli.Active {
+				lspFD = lspCli.OutFD
+			}
+			inReady, lspReady := term.PollStdinOrFD(sys, lspFD, 50)
+
+			// Drain incoming LSP diagnostics / hover / definition replies
+			if lspReady && lspCli.Active {
+				if lspCli.ReadAvailable(sys) {
+					for lspCli.NextMessage(&ed.Diags, &lspMsg) {
+						ed.ApplyLspMsg(&lspMsg)
+					}
+				}
+				if !lspCli.Active {
+					ed.LspActive = false
+					ed.NeedRedraw = true
+				}
+			}
+
+			if !inReady {
+				// Debounce didChange (~150ms idle after edits) so typing stays 0ms-latency
+				if lspCli.Active && ed.Buf.Version() != ed.LspSyncVer {
+					ed.IdleTicks++
+					if ed.IdleTicks >= 3 {
+						ed.IdleTicks = 0
+						ed.LspSyncVer = ed.Buf.Version()
+						lspCli.SendDidChange(sys, ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
+					}
+				}
 				continue
 			}
+
+			ed.IdleTicks = 0
 			nIn := term.ReadStdin(sys, inBuf[:])
 			pos := usize(0)
 			for pos < nIn {
@@ -206,6 +279,33 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 				if ed.WantSave {
 					ed.WantSave = false
 					saveEditorFile(&ed, sys)
+					if lspCli.Active {
+						if ed.Buf.Version() != ed.LspSyncVer {
+							ed.LspSyncVer = ed.Buf.Version()
+							lspCli.SendDidChange(sys, ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
+						}
+						lspCli.SendDidSave(sys)
+					}
+				}
+				if ed.WantHover {
+					ed.WantHover = false
+					if lspCli.Active {
+						if ed.Buf.Version() != ed.LspSyncVer {
+							ed.LspSyncVer = ed.Buf.Version()
+							lspCli.SendDidChange(sys, ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
+						}
+						lspCli.RequestHover(sys, ed.HoverLine, ed.HoverCol)
+					}
+				}
+				if ed.WantDef {
+					ed.WantDef = false
+					if lspCli.Active {
+						if ed.Buf.Version() != ed.LspSyncVer {
+							ed.LspSyncVer = ed.Buf.Version()
+							lspCli.SendDidChange(sys, ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
+						}
+						lspCli.RequestDefinition(sys, ed.DefLine, ed.DefCol)
+					}
 				}
 				if ed.WantQuit {
 					break

@@ -2,7 +2,8 @@
 
 A modern, zero-GC, zero-libc terminal text editor written in 100% pure [FinCore](https://github.com/fincore-lang/fincore) — inspired by `antirez/kilo`, redesigned with modern editor architecture and CUA ergonomics.
 
-- **Single ~192 KB static ELF64 binary** — zero libc, zero ncurses, zero `termios.h`, zero hidden heap allocations
+- **Single ~292 KB static ELF64 binary** — zero libc, zero ncurses, zero `termios.h`, zero hidden heap allocations
+- **First-class FinCore IDE support:** built-in zero-libc `finc lsp` JSON-RPC client (live diagnostics with gutter `E`/`W` markers & underlines, floating TrueColor hover popup, go-to-definition) + rich FinCore syntax highlighting (keywords, types, capabilities, builtins, function calls, multi-line comments)
 - **Deterministic memory:** one boot-time demand-paged `Mem.Reserve` virtual slab (8 MiB Gap Buffer + 4 MiB Undo/Redo log + 1 MiB Clipboard + 512 KiB ANSI frame buffer)
 - **Provably total pure core:** `buffer`, `syntax`, `input`, and `render` are `pure` (Layer-2 Total — compile-time proven terminating, zero syscalls, zero `Unsafe`)
 
@@ -13,7 +14,8 @@ A modern, zero-GC, zero-libc terminal text editor written in 100% pure [FinCore]
 | Buffer structure | `malloc`/`realloc` per line | Gap Buffer over single `Mem.Reserve` slab (O(1) typing) |
 | Undo / Redo | None | Lossless coalesced Undo/Redo (`Ctrl+Z` / `Ctrl+Y`) with save-point tracking |
 | Unicode / UTF-8 | Raw bytes (breaks Cyrillic/wide chars) | UTF-8 codepoint navigation, display width, and tab alignment |
-| Syntax highlighting | C only | Multi-language TrueColor (`.fc`, C/C++, Go, Rust, Python, JSON, Markdown, Shell) with multi-line `/* ... */` tracking |
+| Syntax highlighting | C only | Multi-language TrueColor (`.fc` with builtins/calls, C/C++, Go, Rust, Python, JSON, Markdown, Shell) with multi-line `/* ... */` |
+| LSP / Diagnostics | None | Built-in zero-libc `finc lsp` client: live diagnostics, floating Hover (`Alt+K`), Go to Definition (`F12` / `Alt+G`), Jump Diagnostics (`Alt+N`/`Alt+P`) |
 | Rendering | Multiple writes per frame | Single-write synchronized output (`\x1b[?2026h`..`\x1b[?2026l`), Catppuccin Mocha TrueColor, line-number gutter |
 | Editing ergonomics | Basic arrows + find | Auto-indent, smart Home, bracket matching, `Shift`/`Ctrl` selection, `Ctrl+D` duplicate, `Alt+Up/Down` move line, `Ctrl+G` goto line |
 | Clipboard & Paste | None | Internal clipboard + **OSC 52** system clipboard sync + **Bracketed Paste** (`\x1b[200~`) |
@@ -37,6 +39,9 @@ finc build --deny-warnings -o edit .
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo (also `Ctrl+Shift+Z`) |
 | `Ctrl+F` | Live incremental search (`Enter`/`Down` next, `Up` prev, `Esc` done) |
 | `Ctrl+G` | Go to line |
+| `Alt+K` | LSP Hover popup (FinCore type, effects & signature at cursor) |
+| `F12` / `Alt+G` | LSP Go to Definition |
+| `Alt+N` / `Alt+P` | Jump to Next / Previous LSP diagnostic |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / Cut (selection or current line) / Paste (+ OSC 52 sync) |
 | `Ctrl+A` | Select all |
 | `Ctrl+D` / `Ctrl+K` | Duplicate line / Delete line |
@@ -50,5 +55,5 @@ finc build --deny-warnings -o edit .
 ## Tests
 
 ```bash
-finc test -v ./buffer ./syntax ./input .
+finc test -v ./buffer ./syntax ./input ./lsp .
 ```

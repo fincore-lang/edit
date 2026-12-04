@@ -32,4 +32,11 @@ func TestSyntaxFinCoreMultiLineCommentsAndJSON(t *testing.T) {
 	t.AssertEqUint(u64(toks[1]), u64(TokType), "JSON key -> TokType")
 	t.AssertEqUint(u64(toks[9]), u64(TokString), "JSON string value -> TokString")
 	t.AssertEqUint(u64(toks[23]), u64(TokKeyword), "JSON true -> TokKeyword")
+
+	// FinCore builtins & function calls get distinct tokens
+	bline := strView("n := formatTo(buf[:], strView(\"hi\")) + helper(1)")
+	_ = HighlightLine(LangFinCore, bline, false, toks[:])
+	t.AssertEqUint(u64(toks[5]), u64(TokBuiltin), "formatTo -> TokBuiltin")
+	t.AssertEqUint(u64(toks[22]), u64(TokBuiltin), "strView -> TokBuiltin")
+	t.AssertEqUint(u64(toks[39]), u64(TokFunc), "helper( -> TokFunc")
 }

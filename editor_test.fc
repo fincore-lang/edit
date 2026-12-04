@@ -4,6 +4,7 @@ import (
 	"std/testing"
 	"github.com/fincore-lang/edit/buffer"
 	"github.com/fincore-lang/edit/input"
+	"github.com/fincore-lang/edit/lsp"
 )
 
 func feedBytes(ed *Editor, raw const []byte) {
@@ -106,11 +107,28 @@ func TestEditorEndToEndTypingAutoIndentSelectionUndoSearchAndRender(t *testing.T
 	feedBytes(&ed, strView("\x11"))
 	t.Assert(ed.WantQuit, "second Ctrl+Q exits")
 
-	// 9. Render TrueColor ANSI frame & verify synchronized output + status bar
+	// 9. Simulate LSP diagnostic + hover popup + definition jump & render frame
+	ed.LspActive = true
+	var pm lsp.ParsedMsg
+	lsp.ParseMessage(
+		strView("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///demo.fc\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":10}},\"severity\":1,\"code\":\"E2001\",\"message\":\"bad return\"}]}}"),
+		0, 0, &ed.Diags, &pm,
+	)
+	ed.ApplyLspMsg(&pm)
+	ed.JumpDiagnostic(1)
+	lsp.ParseMessage(
+		strView("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"func main() u64\"}}}"),
+		5, 0, &ed.Diags, &pm,
+	)
+	ed.ApplyLspMsg(&pm)
+
 	nFrame := ed.Render(frameBuf[:])
 	t.Assert(nFrame > 100, "non-empty ANSI frame")
 	t.Assert(containsBytes(frameBuf[:nFrame], "\x1b[?2026h"), "sync output begin")
 	t.Assert(containsBytes(frameBuf[:nFrame], "\x1b[?2026l"), "sync output end")
 	t.Assert(containsBytes(frameBuf[:nFrame], "demo.fc [+]"), "status bar shows filename + dirty flag")
 	t.Assert(containsBytes(frameBuf[:nFrame], "FinCore"), "status bar shows FinCore language badge")
+	t.Assert(containsBytes(frameBuf[:nFrame], "LSP 1E 0W"), "status bar shows live LSP diagnostic counts")
+	t.Assert(containsBytes(frameBuf[:nFrame], "+- Hover"), "floating LSP hover popup rendered")
+	t.Assert(containsBytes(frameBuf[:nFrame], "E2001: bad return"), "bottom bar shows current-line diagnostic")
 }

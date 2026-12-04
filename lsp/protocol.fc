@@ -1,0 +1,480 @@
+// Package lsp implements a zero-GC, zero-libc JSON-RPC 2.0 / Language Server
+// Protocol client tailored for `finc lsp` (live diagnostics, hover, definition).
+//
+// `protocol.fc` is 100% pure (zero syscalls, Layer-2 Total framing & parsers).
+package lsp pure
+
+import (
+	"std/json"
+)
+
+const (
+	MaxDiagnostics usize = 64
+	MaxDiagMsgLen  usize = 160
+	MaxHoverLen    usize = 1024
+	MaxDefPathLen  usize = 512
+
+	SevError   u8 = 1
+	SevWarning u8 = 2
+	SevInfo    u8 = 3
+
+	MsgNone        u8 = 0
+	MsgDiagnostics u8 = 1
+	MsgHover       u8 = 2
+	MsgDefinition  u8 = 3
+	MsgOther       u8 = 4
+)
+
+type Diagnostic struct {
+	Line     usize // 0-based line
+	StartCol usize // 0-based column
+	EndCol   usize // 0-based end column
+	Severity u8    // 1=Error, 2=Warning, 3=Info
+	Code     [12]byte
+	CodeLen  u8
+	Msg      [MaxDiagMsgLen]byte
+	MsgLen   u8
+}
+
+type DiagList struct {
+	Items    [MaxDiagnostics]Diagnostic
+	Count    usize
+	ErrCount usize
+	WrnCount usize
+}
+
+type ParsedMsg struct {
+	Kind    u8
+	ReqID   i64
+	HasVal  bool
+	Hover   [MaxHoverLen]byte
+	HoverLen usize
+	DefPath [MaxDefPathLen]byte
+	DefPathLen usize
+	DefLine usize // 0-based
+	DefCol  usize // 0-based
+}
+
+func putBytes(dst []byte, pos usize, src const []byte) usize {
+	rem := len(dst) - pos
+	n := len(src)
+	if n > rem {
+		n = rem
+	}
+	for i := usize(0); i < n; i++ {
+		dst[pos+i] = src[i]
+	}
+	return pos + n
+}
+
+func putStr(dst []byte, pos usize, s string) usize {
+	return putBytes(dst, pos, strView(s))
+}
+
+func putUint(dst []byte, pos usize, v usize) usize {
+	var tmp [24]byte
+	if v == 0 {
+		return putStr(dst, pos, "0")
+	}
+	n := usize(0)
+	cur := v
+	for step := usize(0); step < 24 && cur > 0; step++ {
+		tmp[n] = byte('0' + (cur % 10))
+		n++
+		cur /= 10
+	}
+	p := pos
+	for k := n; k > 0 && p < len(dst); k-- {
+		dst[p] = tmp[k-1]
+		p++
+	}
+	return p
+}
+
+// WrapFrame wraps a JSON-RPC payload with `Content-Length: N\r\n\r\n`.
+func WrapFrame(body const []byte, out []byte) usize {
+	p := usize(0)
+	p = putStr(out, p, "Content-Length: ")
+	p = putUint(out, p, len(body))
+	p = putStr(out, p, "\r\n\r\n")
+	p = putBytes(out, p, body)
+	return p
+}
+
+func bytesEqCI(a const []byte, lit string) bool {
+	b := strView(lit)
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(b); i++ {
+		ca := a[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 32
+		}
+		cb := b[i]
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 32
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+// TryExtractFrame finds one complete LSP message in `buf`, returning
+// (bodyStart, bodyLen, totalConsumed, ok).
+func TryExtractFrame(buf const []byte) (usize, usize, usize, bool) {
+	n := len(buf)
+	// Locate "\r\n\r\n" header terminator
+	hdrEnd := usize(0)
+	foundHdr := false
+	for i := usize(0); i+3 < n; i++ {
+		if buf[i] == '\r' && buf[i+1] == '\n' && buf[i+2] == '\r' && buf[i+3] == '\n' {
+			hdrEnd = i
+			foundHdr = true
+			break
+		}
+	}
+	if !foundHdr {
+		return 0, 0, 0, false
+	}
+	// Parse Content-Length header
+	contentLen := usize(0)
+	haveLen := false
+	p := usize(0)
+	for step := usize(0); step < 32 && p < hdrEnd; step++ {
+		lineEnd := hdrEnd
+		for j := p; j < hdrEnd; j++ {
+			if buf[j] == '\r' || buf[j] == '\n' {
+				lineEnd = j
+				break
+			}
+		}
+		if lineEnd >= p+15 && bytesEqCI(buf[p:p+15], "content-length:") {
+			k := p + 15
+			for s2 := usize(0); s2 < 32 && k < lineEnd; s2++ {
+				if buf[k] != ' ' && buf[k] != '\t' {
+					break
+				}
+				k++
+			}
+			v := usize(0)
+			for s3 := usize(0); s3 < 16 && k < lineEnd; s3++ {
+				if buf[k] < '0' || buf[k] > '9' {
+					break
+				}
+				v = v*10 + usize(buf[k]-'0')
+				haveLen = true
+				k++
+			}
+			contentLen = v
+		}
+		p = lineEnd + 1
+		if p < hdrEnd && buf[p] == '\n' {
+			p++
+		}
+	}
+	bodyStart := hdrEnd + 4
+	if !haveLen || bodyStart+contentLen > n {
+		return 0, 0, 0, false
+	}
+	return bodyStart, contentLen, bodyStart + contentLen, true
+}
+
+func putJSONEscaped(dst []byte, pos usize, src const []byte) usize {
+	p := pos
+	for i := usize(0); i < len(src); i++ {
+		c := src[i]
+		if c == '"' {
+			p = putStr(dst, p, "\\\"")
+		} else if c == '\\' {
+			p = putStr(dst, p, "\\\\")
+		} else if c == '\n' {
+			p = putStr(dst, p, "\\n")
+		} else if c == '\r' {
+			p = putStr(dst, p, "\\r")
+		} else if c == '\t' {
+			p = putStr(dst, p, "\\t")
+		} else if c < 0x20 {
+			p = putStr(dst, p, " ")
+		} else if p < len(dst) {
+			dst[p] = c
+			p++
+		}
+	}
+	return p
+}
+
+// BuildInitialize builds an LSP `initialize` request frame.
+func BuildInitialize(reqID i64, rootURI const []byte, out []byte) usize {
+	var body [1024]byte
+	p := usize(0)
+	p = putStr(body[:], p, "{\"jsonrpc\":\"2.0\",\"id\":")
+	p = putUint(body[:], p, usize(reqID))
+	p = putStr(body[:], p, ",\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":\"")
+	p = putJSONEscaped(body[:], p, rootURI)
+	p = putStr(body[:], p, "\",\"capabilities\":{}}}")
+	return WrapFrame(body[:p], out)
+}
+
+func BuildInitialized(out []byte) usize {
+	return WrapFrame(strView("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"), out)
+}
+
+// BuildDidOpen builds a `textDocument/didOpen` notification from a two-half GapBuf.
+func BuildDidOpen(uri const []byte, version u64, part1 const []byte, part2 const []byte, scratch []byte, out []byte) usize {
+	p := usize(0)
+	p = putStr(scratch, p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"")
+	p = putJSONEscaped(scratch, p, uri)
+	p = putStr(scratch, p, "\",\"languageId\":\"fincore\",\"version\":")
+	p = putUint(scratch, p, usize(version))
+	p = putStr(scratch, p, ",\"text\":\"")
+	p = putJSONEscaped(scratch, p, part1)
+	p = putJSONEscaped(scratch, p, part2)
+	p = putStr(scratch, p, "\"}}}")
+	return WrapFrame(scratch[:p], out)
+}
+
+// BuildDidChange builds a full-sync `textDocument/didChange` notification.
+func BuildDidChange(uri const []byte, version u64, part1 const []byte, part2 const []byte, scratch []byte, out []byte) usize {
+	p := usize(0)
+	p = putStr(scratch, p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"")
+	p = putJSONEscaped(scratch, p, uri)
+	p = putStr(scratch, p, "\",\"version\":")
+	p = putUint(scratch, p, usize(version))
+	p = putStr(scratch, p, "},\"contentChanges\":[{\"text\":\"")
+	p = putJSONEscaped(scratch, p, part1)
+	p = putJSONEscaped(scratch, p, part2)
+	p = putStr(scratch, p, "\"}]}}")
+	return WrapFrame(scratch[:p], out)
+}
+
+func BuildDidSave(uri const []byte, out []byte) usize {
+	var body [1024]byte
+	p := usize(0)
+	p = putStr(body[:], p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"")
+	p = putJSONEscaped(body[:], p, uri)
+	p = putStr(body[:], p, "\"}}}")
+	return WrapFrame(body[:p], out)
+}
+
+func BuildPosRequest(reqID i64, method string, uri const []byte, line0 usize, col0 usize, out []byte) usize {
+	var body [1024]byte
+	p := usize(0)
+	p = putStr(body[:], p, "{\"jsonrpc\":\"2.0\",\"id\":")
+	p = putUint(body[:], p, usize(reqID))
+	p = putStr(body[:], p, ",\"method\":\"")
+	p = putStr(body[:], p, method)
+	p = putStr(body[:], p, "\",\"params\":{\"textDocument\":{\"uri\":\"")
+	p = putJSONEscaped(body[:], p, uri)
+	p = putStr(body[:], p, "\"},\"position\":{\"line\":")
+	p = putUint(body[:], p, line0)
+	p = putStr(body[:], p, ",\"character\":")
+	p = putUint(body[:], p, col0)
+	p = putStr(body[:], p, "}}}")
+	return WrapFrame(body[:p], out)
+}
+
+func BuildShutdown(reqID i64, out []byte) usize {
+	var body [128]byte
+	p := usize(0)
+	p = putStr(body[:], p, "{\"jsonrpc\":\"2.0\",\"id\":")
+	p = putUint(body[:], p, usize(reqID))
+	p = putStr(body[:], p, ",\"method\":\"shutdown\",\"params\":null}")
+	return WrapFrame(body[:p], out)
+}
+
+func BuildExit(out []byte) usize {
+	return WrapFrame(strView("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}"), out)
+}
+
+func eqStr(a const []byte, lit string) bool {
+	b := strView(lit)
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(b); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func uriToPath(uri const []byte, dst []byte) usize {
+	src := uri
+	if len(src) >= 7 && eqStr(src[:7], "file://") {
+		src = src[7:]
+	}
+	n := len(src)
+	if n > len(dst) {
+		n = len(dst)
+	}
+	for i := usize(0); i < n; i++ {
+		dst[i] = src[i]
+	}
+	return n
+}
+
+// ParseDiagnosticsArray parses `params.diagnostics` JSON array into `dl`.
+func ParseDiagnosticsArray(arr const []byte, dl *DiagList) {
+	dl.Count = 0
+	dl.ErrCount = 0
+	dl.WrnCount = 0
+	n := len(arr)
+	i := usize(0)
+	for step := usize(0); step < 256 && i < n && dl.Count < MaxDiagnostics; step++ {
+		// Find next '{' at array top level
+		objStart := n
+		for s2 := usize(0); s2 < n && i < n; s2++ {
+			if arr[i] == '{' {
+				objStart = i
+				break
+			}
+			i++
+		}
+		if objStart >= n {
+			break
+		}
+		// Match balanced braces skipping JSON strings
+		depth := usize(0)
+		inStr := false
+		objEnd := n
+		for s3 := usize(0); s3 < n && i < n; s3++ {
+			c := arr[i]
+			if inStr {
+				if c == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				if c == '"' {
+					inStr = false
+				}
+				i++
+				continue
+			}
+			if c == '"' {
+				inStr = true
+			} else if c == '{' {
+				depth++
+			} else if c == '}' {
+				if depth > 0 {
+					depth--
+				}
+				if depth == 0 {
+					objEnd = i + 1
+					i++
+					break
+				}
+			}
+			i++
+		}
+		if objEnd > n || objEnd <= objStart {
+			break
+		}
+		obj := arr[objStart:objEnd]
+		var d Diagnostic
+		d.Severity = SevError
+		if sev, ok := json.GetUint(obj, "severity"); ok && sev >= 1 && sev <= 3 {
+			d.Severity = u8(sev)
+		}
+		if rng, rok := json.GetRaw(obj, "range"); rok {
+			if st, sok := json.GetRaw(rng, "start"); sok {
+				if ln, lok := json.GetUint(st, "line"); lok {
+					d.Line = usize(ln)
+				}
+				if ch, cok := json.GetUint(st, "character"); cok {
+					d.StartCol = usize(ch)
+				}
+			}
+			if en, eok := json.GetRaw(rng, "end"); eok {
+				if ch, cok := json.GetUint(en, "character"); cok {
+					d.EndCol = usize(ch)
+				}
+			}
+		}
+		if d.EndCol <= d.StartCol {
+			d.EndCol = d.StartCol + 1
+		}
+		if codeRaw, cok := json.GetString(obj, "code"); cok {
+			cl := json.UnescapeInto(d.Code[:], codeRaw)
+			d.CodeLen = u8(cl)
+		}
+		if msgRaw, mok := json.GetString(obj, "message"); mok {
+			ml := json.UnescapeInto(d.Msg[:], msgRaw)
+			d.MsgLen = u8(ml)
+		}
+		dl.Items[dl.Count] = d
+		dl.Count++
+		if d.Severity == SevError {
+			dl.ErrCount++
+		} else if d.Severity == SevWarning {
+			dl.WrnCount++
+		}
+	}
+}
+
+// ParseMessage decodes an incoming JSON-RPC message from `finc lsp`.
+func ParseMessage(body const []byte, hoverReqID i64, defReqID i64, dl *DiagList, out *ParsedMsg) {
+	out.Kind = MsgOther
+	out.ReqID = 0
+	out.HasVal = false
+	out.HoverLen = 0
+	out.DefPathLen = 0
+	out.DefLine = 0
+	out.DefCol = 0
+
+	if meth, ok := json.GetString(body, "method"); ok {
+		if eqStr(meth, "textDocument/publishDiagnostics") {
+			out.Kind = MsgDiagnostics
+			if params, pok := json.GetRaw(body, "params"); pok {
+				if arr, aok := json.GetRaw(params, "diagnostics"); aok {
+					ParseDiagnosticsArray(arr, dl)
+					out.HasVal = true
+				}
+			}
+			return
+		}
+		return
+	}
+
+	if id, iok := json.GetInt(body, "id"); iok {
+		out.ReqID = id
+		res, rok := json.GetRaw(body, "result")
+		if id == hoverReqID && hoverReqID != 0 {
+			out.Kind = MsgHover
+			if rok && len(res) > 0 && res[0] == '{' {
+				if contents, cok := json.GetRaw(res, "contents"); cok {
+					if val, vok := json.GetString(contents, "value"); vok {
+						out.HoverLen = json.UnescapeInto(out.Hover[:], val)
+						out.HasVal = out.HoverLen > 0
+					}
+				}
+			}
+			return
+		}
+		if id == defReqID && defReqID != 0 {
+			out.Kind = MsgDefinition
+			if rok && len(res) > 0 && res[0] == '{' {
+				if rawUri, uok := json.GetString(res, "uri"); uok {
+					var ubuf [MaxDefPathLen + 16]byte
+					ul := json.UnescapeInto(ubuf[:], rawUri)
+					out.DefPathLen = uriToPath(ubuf[:ul], out.DefPath[:])
+					if rng, gok := json.GetRaw(res, "range"); gok {
+						if st, sok := json.GetRaw(rng, "start"); sok {
+							if ln, lok := json.GetUint(st, "line"); lok {
+								out.DefLine = usize(ln)
+							}
+							if ch, cok := json.GetUint(st, "character"); cok {
+								out.DefCol = usize(ch)
+							}
+						}
+					}
+					out.HasVal = out.DefPathLen > 0
+				}
+			}
+			return
+		}
+	}
+}

@@ -1,0 +1,97 @@
+package lsp on linux with Env, Syscall, Div, Unsafe
+
+import (
+	"std/testing"
+)
+
+func TestLSPFrameAndParsers(t *testing.T) {
+	// 1. Content-Length framing round-trip
+	var framed [512]byte
+	body := strView("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///a.fc\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":3,\"character\":8},\"end\":{\"line\":3,\"character\":14}},\"severity\":1,\"code\":\"E2001\",\"source\":\"finc\",\"message\":\"undefined identifier 'bogus'\"}]}}")
+	fn := WrapFrame(body, framed[:])
+	bStart, bLen, consumed, ok := TryExtractFrame(framed[:fn])
+	t.Assert(ok && consumed == fn && bLen == len(body), "TryExtractFrame round-trip")
+
+	var dl DiagList
+	var pm ParsedMsg
+	ParseMessage(framed[bStart:bStart+bLen], 0, 0, &dl, &pm)
+	t.Assert(pm.Kind == MsgDiagnostics && pm.HasVal, "parsed diagnostics message")
+	t.AssertEqUint(u64(dl.Count), 1, "1 diagnostic")
+	t.AssertEqUint(u64(dl.ErrCount), 1, "1 error")
+	t.AssertEqUint(u64(dl.Items[0].Line), 3, "line 3")
+	t.AssertEqUint(u64(dl.Items[0].StartCol), 8, "col 8")
+	t.Assert(string(dl.Items[0].Code[:usize(dl.Items[0].CodeLen)]) == "E2001", "code E2001")
+
+	// 2. Hover response
+	hBody := strView("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```fincore\\nfunc add(a u64, b u64) u64\\n```\"}}}")
+	ParseMessage(hBody, 7, 0, &dl, &pm)
+	t.Assert(pm.Kind == MsgHover && pm.HasVal && pm.HoverLen > 10, "parsed hover markdown")
+
+	// 3. Definition response
+	dBody := strView("{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"uri\":\"file:///tmp/demo.fc\",\"range\":{\"start\":{\"line\":12,\"character\":5},\"end\":{\"line\":12,\"character\":10}}}}")
+	ParseMessage(dBody, 7, 9, &dl, &pm)
+	t.Assert(pm.Kind == MsgDefinition && pm.HasVal, "parsed definition")
+	t.AssertEqUint(u64(pm.DefLine), 12, "def line 12")
+	t.AssertEqUint(u64(pm.DefCol), 5, "def col 5")
+	t.Assert(string(pm.DefPath[:pm.DefPathLen]) == "/tmp/demo.fc", "def path decoded")
+}
+
+func TestLiveFincLspDiagnosticsHoverAndDefinition(t *testing.T, env Env, sys Syscall) with Div, Unsafe {
+	var fincBin [512]byte
+	var empty [0]byte
+	fpLen, found := FindFincBinary(sys, env, empty[:], fincBin[:])
+	if !found {
+		t.Skip("finc binary not found in workspace or PATH")
+		return
+	}
+
+	var cli Client
+	t.Assert(cli.Start(sys, env, fincBin[:fpLen], strView("/tmp/edit_live_lsp_test.fc")), "spawn finc lsp")
+	defer cli.Stop(sys)
+
+	src := strView("package main\n\nfunc helper(x u64) u64 {\n\treturn x + 1\n}\n\nfunc main() {\n\t_ = helper(41)\n\t_ = missingIdent\n}\n")
+	var scratch [4096]byte
+	var out [4096]byte
+	cli.SendDidOpen(sys, src, empty[:], scratch[:], out[:])
+	cli.RequestHover(sys, 7, 6)      // "helper" on line 7 (0-based)
+	cli.RequestDefinition(sys, 7, 6) // jump to "func helper" on line 2 (0-based)
+
+	var dl DiagList
+	var pm ParsedMsg
+	gotDiag := false
+	gotHover := false
+	gotDef := false
+	var defLine usize = 999
+
+	// Wait up to 3 seconds (60 * 50ms polls) for all 3 live replies from `finc lsp`
+	for wait := usize(0); wait < 60 && !(gotDiag && gotHover && gotDef); wait++ {
+		var pfd [8]byte
+		u := u32(cli.OutFD)
+		pfd[0] = byte(u & 0xFF)
+		pfd[1] = byte((u >> 8) & 0xFF)
+		pfd[2] = byte((u >> 16) & 0xFF)
+		pfd[3] = byte((u >> 24) & 0xFF)
+		pfd[4] = 1 // POLLIN
+		var pr i64 = 0
+		unsafe {
+			pr = sys.Raw6(SysPoll, ptrAddr(&pfd[0]), 1, 50, 0, 0, 0)
+		}
+		if pr > 0 && cli.ReadAvailable(sys) {
+			for cli.NextMessage(&dl, &pm) {
+				if pm.Kind == MsgDiagnostics && dl.ErrCount >= 1 {
+					gotDiag = true
+				} else if pm.Kind == MsgHover && pm.HasVal {
+					gotHover = true
+				} else if pm.Kind == MsgDefinition && pm.HasVal {
+					gotDef = true
+					defLine = pm.DefLine
+				}
+			}
+		}
+	}
+
+	t.Assert(gotDiag, "received live E2001 diagnostic from finc lsp")
+	t.Assert(dl.ErrCount >= 1, "at least 1 error reported for missingIdent")
+	t.Assert(gotHover, "received live hover info for helper from finc lsp")
+	t.Assert(gotDef && defLine == 2, "received live go-to-definition for helper at line 2")
+}

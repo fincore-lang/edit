@@ -22,6 +22,8 @@ const (
 	TokOp      u8 = 6
 	TokMacro   u8 = 7
 	TokHeading u8 = 8
+	TokBuiltin u8 = 9
+	TokFunc    u8 = 10
 )
 
 func endsWith(path const []byte, suffix string) bool {
@@ -144,8 +146,21 @@ func classifyWord(lang u8, w const []byte) u8 {
 			eqWord(w, "bool") || eqWord(w, "byte") || eqWord(w, "string") || eqWord(w, "error") ||
 			eqWord(w, "any") || eqWord(w, "Stdio") || eqWord(w, "FS") || eqWord(w, "Env") ||
 			eqWord(w, "Net") || eqWord(w, "Clock") || eqWord(w, "Signals") || eqWord(w, "Syscall") ||
-			eqWord(w, "Mem") || eqWord(w, "Div") || eqWord(w, "Unsafe") || eqWord(w, "Exec") {
+			eqWord(w, "Mem") || eqWord(w, "Div") || eqWord(w, "Unsafe") || eqWord(w, "Exec") ||
+			eqWord(w, "Conn") || eqWord(w, "Listener") || eqWord(w, "Context") || eqWord(w, "Scope") ||
+			eqWord(w, "FiberScope") || eqWord(w, "ParScope") || eqWord(w, "Atomic") || eqWord(w, "Slot") {
 			return TokType
+		}
+		if eqWord(w, "len") || eqWord(w, "cap") || eqWord(w, "copy") || eqWord(w, "formatTo") ||
+			eqWord(w, "strView") || eqWord(w, "strBytes") || eqWord(w, "bytesToStr") || eqWord(w, "bytesEqual") ||
+			eqWord(w, "slicePtr") || eqWord(w, "ptrAddr") || eqWord(w, "cstr") || eqWord(w, "panic") ||
+			eqWord(w, "min") || eqWord(w, "max") || eqWord(w, "grad") || eqWord(w, "jvp") ||
+			eqWord(w, "stopGrad") || eqWord(w, "embed") || eqWord(w, "embedBytes") ||
+			eqWord(w, "NewContext") || eqWord(w, "NewScope") || eqWord(w, "NewFiberScope") ||
+			eqWord(w, "NewParScope") || eqWord(w, "Cancelled") || eqWord(w, "spirvBytes") ||
+			eqWord(w, "wgslSource") || eqWord(w, "cFuncPtr") || eqWord(w, "mmioRead8") ||
+			eqWord(w, "mmioWrite8") || eqWord(w, "mmioRead32") || eqWord(w, "mmioWrite32") {
+			return TokBuiltin
 		}
 		return TokNormal
 	}
@@ -422,7 +437,7 @@ func HighlightLine(lang u8, line const []byte, inComment bool, out []u8) bool {
 			continue
 		}
 
-		// Identifiers / keywords / types
+		// Identifiers / keywords / types / builtins / function calls
 		if isIdentStart(b) {
 			s := i
 			i++
@@ -433,6 +448,11 @@ func HighlightLine(lang u8, line const []byte, inComment bool, out []u8) bool {
 				i++
 			}
 			tok := classifyWord(lang, line[s:i])
+			if tok == TokNormal && i < n && (line[i] == '(' || line[i] == '[') {
+				if line[i] == '(' {
+					tok = TokFunc
+				}
+			}
 			fillTok(out, s, i, tok)
 			continue
 		}
