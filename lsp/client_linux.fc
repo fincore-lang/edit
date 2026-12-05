@@ -77,21 +77,21 @@ func FindFincBinary(sys Syscall, env Env, overridePath const []byte, out []byte)
 		return n, true
 	}
 	// Check workspace relative locations
-	if isExecutable(sys, strView("./bin/finc")) {
-		return putBytes(out, 0, strView("./bin/finc")), true
+	if isExecutable(sys, const []byte("./bin/finc")) {
+		return putBytes(out, 0, const []byte("./bin/finc")), true
 	}
-	if isExecutable(sys, strView("../finc/bin/finc")) {
-		return putBytes(out, 0, strView("../finc/bin/finc")), true
+	if isExecutable(sys, const []byte("../finc/bin/finc")) {
+		return putBytes(out, 0, const []byte("../finc/bin/finc")), true
 	}
-	if isExecutable(sys, strView("./finc/bin/finc")) {
-		return putBytes(out, 0, strView("./finc/bin/finc")), true
+	if isExecutable(sys, const []byte("./finc/bin/finc")) {
+		return putBytes(out, 0, const []byte("./finc/bin/finc")), true
 	}
-	if isExecutable(sys, strView("../../finc/bin/finc")) {
-		return putBytes(out, 0, strView("../../finc/bin/finc")), true
+	if isExecutable(sys, const []byte("../../finc/bin/finc")) {
+		return putBytes(out, 0, const []byte("../../finc/bin/finc")), true
 	}
 	// Check relative to the running `edit` binary itself via /proc/self/exe
 	var selfLink [24]byte
-	_ = makeCPath(selfLink[:], strView("/proc/self/exe"))
+	_ = makeCPath(selfLink[:], const []byte("/proc/self/exe"))
 	var exeBuf [512]byte
 	var exeLen i64 = 0
 	unsafe {
@@ -124,7 +124,7 @@ func FindFincBinary(sys Syscall, env Env, overridePath const []byte, out []byte)
 	// Search $PATH
 	pathVal, hasPath := env.GetEnv("PATH")
 	if hasPath {
-		pb := strView(pathVal)
+		pb := const []byte(pathVal)
 		start := usize(0)
 		for i := usize(0); i <= len(pb); i++ {
 			if i == len(pb) || pb[i] == ':' {
@@ -228,7 +228,7 @@ func (c *Client) Start(sys Syscall, env Env, fincBin const []byte, filePath cons
 	envCnt := usize(0)
 	if pv, ok := env.GetEnv("PATH"); ok {
 		ep := putStr(envPath[:], 0, "PATH=")
-		ep = putBytes(envPath[:], ep, strView(pv))
+		ep = putBytes(envPath[:], ep, const []byte(pv))
 		if ep < len(envPath) {
 			envPath[ep] = 0
 			envp[envCnt] = ptrAddr(&envPath[0])
@@ -237,7 +237,7 @@ func (c *Client) Start(sys Syscall, env Env, fincBin const []byte, filePath cons
 	}
 	if hv, ok := env.GetEnv("HOME"); ok {
 		ep := putStr(envHome[:], 0, "HOME=")
-		ep = putBytes(envHome[:], ep, strView(hv))
+		ep = putBytes(envHome[:], ep, const []byte(hv))
 		if ep < len(envHome) {
 			envHome[ep] = 0
 			envp[envCnt] = ptrAddr(&envHome[0])
@@ -306,7 +306,7 @@ func (c *Client) Start(sys Syscall, env Env, fincBin const []byte, filePath cons
 
 	// Send initialize + initialized
 	var rootURI [600]byte
-	ruLen := BuildFileURI(sys, strView("."), rootURI[:])
+	ruLen := BuildFileURI(sys, const []byte("."), rootURI[:])
 	var frame [1200]byte
 	n1 := BuildInitialize(c.NextID, rootURI[:ruLen], frame[:])
 	c.NextID++

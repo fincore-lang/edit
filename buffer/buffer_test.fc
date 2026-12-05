@@ -5,7 +5,7 @@ import (
 )
 
 func bufEquals(g *GapBuf, want string) bool {
-	w := strView(want)
+	w := const []byte(want)
 	if g.Len() != len(w) {
 		return false
 	}
@@ -20,7 +20,7 @@ func bufEquals(g *GapBuf, want string) bool {
 func TestGapBufInsertDeleteMoveAndUTF8(t *testing.T) {
 	var raw [512]byte
 	g := NewGapBuf(raw[:])
-	t.Assert(g.Load(strView("Здравей, свят!")), "load UTF-8 Bulgarian")
+	t.Assert(g.Load(const []byte("Здравей, свят!")), "load UTF-8 Bulgarian")
 	t.AssertEqUint(u64(g.Len()), 25, "UTF-8 byte length")
 
 	// Step forward through first 2 Cyrillic chars ("Зд" = 4 bytes)
@@ -31,10 +31,10 @@ func TestGapBufInsertDeleteMoveAndUTF8(t *testing.T) {
 	t.AssertEqUint(u64(g.PrevChar(p2)), 2, "PrevChar steps back 2 bytes")
 
 	// Insert in the middle & verify line index + display columns with tabs
-	t.Assert(g.Insert(16, strView("FinCore ")), "insert mid-buffer")
+	t.Assert(g.Insert(16, const []byte("FinCore ")), "insert mid-buffer")
 	t.Assert(bufEquals(&g, "Здравей, FinCore свят!"), "UTF-8 mid-insert matches")
 
-	_ = g.Load(strView("\tЗд\nsecond line\nthird"))
+	_ = g.Load(const []byte("\tЗд\nsecond line\nthird"))
 	var starts [32]u32
 	li := NewLineIndex(starts[:])
 	li.Sync(&g)
@@ -57,12 +57,12 @@ func TestUndoRedoCoalescingAndSaveDirty(t *testing.T) {
 	t.Assert(!h.IsDirty(), "initially clean")
 
 	// Simulate typing "abc" (should coalesce into 1 undo op!)
-	_ = g.Insert(0, strView("a"))
-	h.RecordInsert(0, strView("a"), 0, 1, 0, true)
-	_ = g.Insert(1, strView("b"))
-	h.RecordInsert(1, strView("b"), 1, 2, 0, true)
-	_ = g.Insert(2, strView("c"))
-	h.RecordInsert(2, strView("c"), 2, 3, 0, true)
+	_ = g.Insert(0, const []byte("a"))
+	h.RecordInsert(0, const []byte("a"), 0, 1, 0, true)
+	_ = g.Insert(1, const []byte("b"))
+	h.RecordInsert(1, const []byte("b"), 1, 2, 0, true)
+	_ = g.Insert(2, const []byte("c"))
+	h.RecordInsert(2, const []byte("c"), 2, 3, 0, true)
 
 	t.Assert(h.IsDirty(), "dirty after typing")
 	t.AssertEqUint(u64(h.UndoDepth()), 1, "coalesced 'abc' into 1 undo op")
@@ -70,8 +70,8 @@ func TestUndoRedoCoalescingAndSaveDirty(t *testing.T) {
 	// Save at "abc", then type "d" (must NOT coalesce across save point!)
 	h.MarkSaved()
 	t.Assert(!h.IsDirty(), "clean after save")
-	_ = g.Insert(3, strView("d"))
-	h.RecordInsert(3, strView("d"), 3, 4, 0, true)
+	_ = g.Insert(3, const []byte("d"))
+	h.RecordInsert(3, const []byte("d"), 3, 4, 0, true)
 	t.AssertEqUint(u64(h.UndoDepth()), 2, "no coalesce across save point")
 	t.Assert(h.IsDirty(), "dirty again")
 
@@ -102,14 +102,14 @@ func TestUndoRedoCoalescingAndSaveDirty(t *testing.T) {
 func TestSearchAndBracketMatching(t *testing.T) {
 	var raw [256]byte
 	g := NewGapBuf(raw[:])
-	_ = g.Load(strView("func foo(a [2]u8) { return bar(a[0]) }"))
+	_ = g.Load(const []byte("func foo(a [2]u8) { return bar(a[0]) }"))
 
 	// Case-insensitive forward & backward search
-	p1, ok1 := g.FindNext(strView("FOO"), 0, false)
+	p1, ok1 := g.FindNext(const []byte("FOO"), 0, false)
 	t.Assert(ok1 && p1 == 5, "FindNext FOO at 5")
-	tot, idx := g.CountMatches(strView("a"), 9, false)
+	tot, idx := g.CountMatches(const []byte("a"), 9, false)
 	t.Assert(tot == 3 && idx == 1, "CountMatches 'a' total=3 idx=1")
-	pPrev, okP := g.FindPrev(strView("a"), 10, false)
+	pPrev, okP := g.FindPrev(const []byte("a"), 10, false)
 	t.Assert(okP && pPrev == 9, "FindPrev 'a' before 10 -> 9")
 
 	// Nested bracket matching: '(' at 8 matches ')' at 16; '{' at 18 matches '}' at 37

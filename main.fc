@@ -28,7 +28,7 @@ const (
 )
 
 func strEqBytes(a const []byte, lit string) bool {
-	b := strView(lit)
+	b := const []byte(lit)
 	if len(a) != len(b) {
 		return false
 	}
@@ -173,7 +173,7 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 
 	argc := env.ArgsCount()
 	for i := usize(1); i < argc; i++ {
-		a := strView(env.Arg(i))
+		a := const []byte(env.Arg(i))
 		if strEqBytes(a, "--version") || strEqBytes(a, "-v") {
 			return io.WriteStdout("fincore-edit v" + EditVersion + " (zero-GC, zero-libc, FinCore LSP)\n")
 		}
@@ -183,7 +183,7 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 		}
 		if strEqBytes(a, "--lsp") && i+1 < argc {
 			i++
-			lp := strView(env.Arg(i))
+			lp := const []byte(env.Arg(i))
 			ln := len(lp)
 			if ln > len(lspOverride) {
 				ln = len(lspOverride)

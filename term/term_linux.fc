@@ -129,7 +129,7 @@ func (t *TTY) EnterRaw(sys Syscall) i64 with Div, Unsafe {
 	}
 	t.rawActive = true
 	// Alt screen + SGR 1006 mouse (click + drag + wheel) + bracketed paste + beam cursor
-	_ = WriteStdout(sys, strView("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[6 q"))
+	_ = WriteStdout(sys, const []byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[6 q"))
 	return 0
 }
 
@@ -139,7 +139,7 @@ func (t *TTY) Restore(sys Syscall) with Div, Unsafe {
 		return
 	}
 	t.rawActive = false
-	_ = WriteStdout(sys, strView("\x1b[0m\x1b[0 q\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l"))
+	_ = WriteStdout(sys, const []byte("\x1b[0m\x1b[0 q\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l"))
 	unsafe {
 		_ = sys.Raw6(SysIoctl, 0, IoctlTCSETSW, ptrAddr(&t.origTermios[0]), 0, 0, 0)
 	}
@@ -219,13 +219,13 @@ func CopyOSC52(sys Syscall, text const []byte) with Div, Unsafe {
 		return
 	}
 	const b64Tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-	tbl := strView(b64Tbl)
+	tbl := const []byte(b64Tbl)
 	// Cap OSC 52 payload at 24 KiB to stay within every terminal's OSC limit
 	n := len(text)
 	if n > 24576 {
 		n = 24576
 	}
-	_ = WriteStdout(sys, strView("\x1b]52;c;"))
+	_ = WriteStdout(sys, const []byte("\x1b]52;c;"))
 	var chunk [512]byte
 	ci := usize(0)
 	i := usize(0)
@@ -263,7 +263,7 @@ func CopyOSC52(sys Syscall, text const []byte) with Div, Unsafe {
 	if ci > 0 {
 		_ = WriteStdout(sys, chunk[:ci])
 	}
-	_ = WriteStdout(sys, strView("\x07"))
+	_ = WriteStdout(sys, const []byte("\x07"))
 }
 
 func makeCPath(dst []byte, path const []byte) bool {
@@ -325,7 +325,7 @@ func WriteFileAtomic(sys Syscall, path const []byte, part1 const []byte, part2 c
 	if !makeCPath(cpath[:], path) {
 		return 36
 	}
-	suffix := strView(".edit.tmp")
+	suffix := const []byte(".edit.tmp")
 	if len(path)+len(suffix)+1 > len(tmpPath) {
 		return 36
 	}

@@ -68,7 +68,7 @@ func putBytes(dst []byte, pos usize, src const []byte) usize {
 }
 
 func putStr(dst []byte, pos usize, s string) usize {
-	return putBytes(dst, pos, strView(s))
+	return putBytes(dst, pos, const []byte(s))
 }
 
 func putUint(dst []byte, pos usize, v usize) usize {
@@ -102,7 +102,7 @@ func WrapFrame(body const []byte, out []byte) usize {
 }
 
 func bytesEqCI(a const []byte, lit string) bool {
-	b := strView(lit)
+	b := const []byte(lit)
 	if len(a) != len(b) {
 		return false
 	}
@@ -219,7 +219,7 @@ func BuildInitialize(reqID i64, rootURI const []byte, out []byte) usize {
 }
 
 func BuildInitialized(out []byte) usize {
-	return WrapFrame(strView("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"), out)
+	return WrapFrame(const []byte("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"), out)
 }
 
 // BuildDidOpen builds a `textDocument/didOpen` notification from a two-half GapBuf.
@@ -286,11 +286,11 @@ func BuildShutdown(reqID i64, out []byte) usize {
 }
 
 func BuildExit(out []byte) usize {
-	return WrapFrame(strView("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}"), out)
+	return WrapFrame(const []byte("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}"), out)
 }
 
 func eqStr(a const []byte, lit string) bool {
-	b := strView(lit)
+	b := const []byte(lit)
 	if len(a) != len(b) {
 		return false
 	}

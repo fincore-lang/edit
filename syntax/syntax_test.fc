@@ -5,13 +5,13 @@ import (
 )
 
 func TestSyntaxFinCoreMultiLineCommentsAndJSON(t *testing.T) {
-	t.AssertEqUint(u64(DetectLang(strView("main.fc"))), u64(LangFinCore), "detect .fc")
-	t.AssertEqUint(u64(DetectLang(strView("data.json"))), u64(LangJSON), "detect .json")
-	t.AssertEqUint(u64(DetectLang(strView("README.md"))), u64(LangMarkdown), "detect .md")
+	t.AssertEqUint(u64(DetectLang(const []byte("main.fc"))), u64(LangFinCore), "detect .fc")
+	t.AssertEqUint(u64(DetectLang(const []byte("data.json"))), u64(LangJSON), "detect .json")
+	t.AssertEqUint(u64(DetectLang(const []byte("README.md"))), u64(LangMarkdown), "detect .md")
 
 	var toks [128]u8
 	// FinCore line with keyword, type, number, string, and block comment open
-	line1 := strView("func add(x u64) u64 { /* start")
+	line1 := const []byte("func add(x u64) u64 { /* start")
 	inBlk := HighlightLine(LangFinCore, line1, false, toks[:])
 	t.Assert(inBlk, "block comment stays open across newline")
 	t.AssertEqUint(u64(toks[0]), u64(TokKeyword), "func is keyword")
@@ -19,7 +19,7 @@ func TestSyntaxFinCoreMultiLineCommentsAndJSON(t *testing.T) {
 	t.AssertEqUint(u64(toks[22]), u64(TokComment), "/* start is comment")
 
 	// Next line closes block comment and continues with keyword + number
-	line2 := strView("still comment */ return 42")
+	line2 := const []byte("still comment */ return 42")
 	inBlk2 := HighlightLine(LangFinCore, line2, inBlk, toks[:])
 	t.Assert(!inBlk2, "block comment closed")
 	t.AssertEqUint(u64(toks[0]), u64(TokComment), "still comment")
@@ -27,16 +27,17 @@ func TestSyntaxFinCoreMultiLineCommentsAndJSON(t *testing.T) {
 	t.AssertEqUint(u64(toks[24]), u64(TokNumber), "42 is number")
 
 	// JSON distinguishes object keys (TokType) from string values (TokString)
-	jline := strView("{\"name\": \"finc\", \"ok\": true}")
+	jline := const []byte("{\"name\": \"finc\", \"ok\": true}")
 	_ = HighlightLine(LangJSON, jline, false, toks[:])
 	t.AssertEqUint(u64(toks[1]), u64(TokType), "JSON key -> TokType")
 	t.AssertEqUint(u64(toks[9]), u64(TokString), "JSON string value -> TokString")
 	t.AssertEqUint(u64(toks[23]), u64(TokKeyword), "JSON true -> TokKeyword")
 
-	// FinCore builtins & function calls get distinct tokens
-	bline := strView("n := formatTo(buf[:], strView(\"hi\")) + helper(1)")
+	// FinCore builtins, keywords, types & function calls get distinct tokens
+	bline := const []byte("n := formatTo(buf[:], const []byte(\"hi\")) + helper(1)")
 	_ = HighlightLine(LangFinCore, bline, false, toks[:])
 	t.AssertEqUint(u64(toks[5]), u64(TokBuiltin), "formatTo -> TokBuiltin")
-	t.AssertEqUint(u64(toks[22]), u64(TokBuiltin), "strView -> TokBuiltin")
-	t.AssertEqUint(u64(toks[39]), u64(TokFunc), "helper( -> TokFunc")
+	t.AssertEqUint(u64(toks[22]), u64(TokKeyword), "const -> TokKeyword")
+	t.AssertEqUint(u64(toks[30]), u64(TokType), "byte -> TokType")
+	t.AssertEqUint(u64(toks[44]), u64(TokFunc), "helper( -> TokFunc")
 }

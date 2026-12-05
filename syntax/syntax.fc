@@ -27,7 +27,7 @@ const (
 )
 
 func endsWith(path const []byte, suffix string) bool {
-	s := strView(suffix)
+	s := const []byte(suffix)
 	if len(path) < len(s) {
 		return false
 	}
@@ -113,7 +113,7 @@ func isHex(b byte) bool {
 }
 
 func eqWord(w const []byte, lit string) bool {
-	s := strView(lit)
+	s := const []byte(lit)
 	if len(w) != len(s) {
 		return false
 	}
@@ -152,7 +152,7 @@ func classifyWord(lang u8, w const []byte) u8 {
 			return TokType
 		}
 		if eqWord(w, "len") || eqWord(w, "cap") || eqWord(w, "copy") || eqWord(w, "formatTo") ||
-			eqWord(w, "strView") || eqWord(w, "strBytes") || eqWord(w, "bytesToStr") || eqWord(w, "bytesEqual") ||
+			eqWord(w, "bytesEqual") ||
 			eqWord(w, "slicePtr") || eqWord(w, "ptrAddr") || eqWord(w, "cstr") || eqWord(w, "panic") ||
 			eqWord(w, "min") || eqWord(w, "max") || eqWord(w, "grad") || eqWord(w, "jvp") ||
 			eqWord(w, "stopGrad") || eqWord(w, "embed") || eqWord(w, "embedBytes") ||

@@ -12,32 +12,32 @@ func TestInputANSIKeysMouseAndBracketedPaste(t *testing.T) {
 	t.Assert(n == 1 && ev.Kind == EvKey && ev.Mods == ModCtrl && ev.Key == 's', "Ctrl+S decoded")
 
 	// Shift+Right (\x1b[1;2C)
-	ev2, n2 := ParseNext(strView("\x1b[1;2C"))
+	ev2, n2 := ParseNext(const []byte("\x1b[1;2C"))
 	t.Assert(n2 == 6 && ev2.Kind == EvKey && ev2.Key == KeyRight && ev2.Mods == ModShift, "Shift+Right decoded")
 
 	// Ctrl+Left (\x1b[1;5D)
-	ev3, n3 := ParseNext(strView("\x1b[1;5D"))
+	ev3, n3 := ParseNext(const []byte("\x1b[1;5D"))
 	t.Assert(n3 == 6 && ev3.Kind == EvKey && ev3.Key == KeyLeft && ev3.Mods == ModCtrl, "Ctrl+Left decoded")
 
 	// Alt+Up (\x1b[1;3A)
-	ev4, n4 := ParseNext(strView("\x1b[1;3A"))
+	ev4, n4 := ParseNext(const []byte("\x1b[1;3A"))
 	t.Assert(n4 == 6 && ev4.Kind == EvKey && ev4.Key == KeyUp && ev4.Mods == ModAlt, "Alt+Up decoded")
 
 	// SGR 1006 Mouse press at col 10, row 5 (1-based: 11;6)
-	evM, nM := ParseNext(strView("\x1b[<0;11;6M"))
+	evM, nM := ParseNext(const []byte("\x1b[<0;11;6M"))
 	t.Assert(nM == 10 && evM.Kind == EvMouse && evM.MouseKind == MousePress && evM.Col == 10 && evM.Row == 5, "MousePress decoded")
 
 	// SGR 1006 Mouse wheel down (\x1b[<65;4;3M)
-	evW, nW := ParseNext(strView("\x1b[<65;4;3M"))
+	evW, nW := ParseNext(const []byte("\x1b[<65;4;3M"))
 	t.Assert(nW == 10 && evW.Kind == EvMouse && evW.MouseKind == MouseWheelDown, "MouseWheelDown decoded")
 
 	// Bracketed paste start & end
-	evPS, nPS := ParseNext(strView("\x1b[200~"))
+	evPS, nPS := ParseNext(const []byte("\x1b[200~"))
 	t.Assert(nPS == 6 && evPS.Kind == EvPasteStart, "PasteStart decoded")
-	evPE, nPE := ParseNext(strView("\x1b[201~"))
+	evPE, nPE := ParseNext(const []byte("\x1b[201~"))
 	t.Assert(nPE == 6 && evPE.Kind == EvPasteEnd, "PasteEnd decoded")
 
 	// Multi-byte UTF-8 Cyrillic ('Б' = 2 bytes)
-	evU, nU := ParseNext(strView("Б"))
+	evU, nU := ParseNext(const []byte("Б"))
 	t.Assert(nU == 2 && evU.Kind == EvChar && evU.TextLen == 2, "UTF-8 Cyrillic decoded")
 }

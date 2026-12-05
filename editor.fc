@@ -154,7 +154,7 @@ func (ed *Editor) SetStatus(msg const []byte) {
 }
 
 func (ed *Editor) SetStatusStr(msg string) {
-	ed.SetStatus(strView(msg))
+	ed.SetStatus(const []byte(msg))
 }
 
 func (ed *Editor) ClearSelection() {

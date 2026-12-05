@@ -87,7 +87,7 @@ func (fb *FrameBuf) putBytes(s const []byte) {
 }
 
 func (fb *FrameBuf) putStr(s string) {
-	fb.putBytes(strView(s))
+	fb.putBytes(const []byte(s))
 }
 
 func (fb *FrameBuf) putUint(v usize) {
