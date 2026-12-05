@@ -32,6 +32,7 @@ jobs:
           finc test -v ./buffer
           finc test -v ./syntax
           finc test -v ./input
+          finc test -v ./render
           finc test -v ./lsp
           finc test -v .
           finc build --deny-warnings -o /tmp/edit .

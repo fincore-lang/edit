@@ -90,6 +90,9 @@ type Editor struct {
 	OpenCol       usize
 	OpenCursor    usize
 	OpenUseCursor bool
+
+	// Active TrueColor palette (live Omarchy theme or Catppuccin Mocha fallback)
+	Theme render.Theme
 }
 
 func (ed *Editor) InitDefaults(rows usize, cols usize) {
@@ -127,6 +130,7 @@ func (ed *Editor) InitDefaults(rows usize, cols usize) {
 	ed.JumpDepth = 0
 	ed.WantOpenFile = false
 	ed.OpenPathLen = 0
+	ed.Theme = render.DefaultTheme()
 	ed.Lines.Sync(&ed.Buf)
 }
 
@@ -312,6 +316,8 @@ func (ed *Editor) Render(outBuf []byte) usize {
 		HasDiags:     ed.Diags.Count > 0,
 		Diags:        &ed.Diags,
 		HoverText:    ed.HoverBuf[:ed.HoverLen],
+		HasTheme:     true,
+		Theme:        &ed.Theme,
 	}
 	ed.NeedRedraw = false
 	return render.RenderFrame(&ed.Buf, &ed.Lines, &vs, outBuf)

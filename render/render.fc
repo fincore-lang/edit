@@ -4,7 +4,7 @@
 // Features:
 //   - Synchronized output (\x1b[?2026h .. \x1b[?2026l) for zero flicker
 //   - Auto-sized line number gutter with active line highlight
-//   - Incremental TrueColor syntax highlighting (Catppuccin Mocha palette)
+//   - Incremental TrueColor syntax highlighting (live Omarchy theme + Catppuccin Mocha fallback)
 //   - Selection, live search matches, active match, and matching bracket highlights
 //   - Modern status bar + interactive prompt/message bar
 package render pure
@@ -60,6 +60,8 @@ type ViewState struct {
 	HasDiags  bool
 	Diags     const *lsp.DiagList
 	HoverText const []byte
+	HasTheme  bool
+	Theme     const *Theme
 }
 
 type FrameBuf struct {
@@ -136,30 +138,59 @@ func GutterWidth(totalLines usize) usize {
 	return d + 2 // " 123 "
 }
 
-func putTokFG(fb *FrameBuf, tok u8) {
-	// Catppuccin Mocha TrueColor foreground palette
+func (fb *FrameBuf) putFG(c RGB) {
+	fb.putStr("\x1b[38;2;")
+	fb.putUint(usize(c.R))
+	fb.putByte(';')
+	fb.putUint(usize(c.G))
+	fb.putByte(';')
+	fb.putUint(usize(c.B))
+	fb.putByte('m')
+}
+
+func (fb *FrameBuf) putBoldFG(c RGB) {
+	fb.putStr("\x1b[1;38;2;")
+	fb.putUint(usize(c.R))
+	fb.putByte(';')
+	fb.putUint(usize(c.G))
+	fb.putByte(';')
+	fb.putUint(usize(c.B))
+	fb.putByte('m')
+}
+
+func (fb *FrameBuf) putBG(c RGB) {
+	fb.putStr("\x1b[48;2;")
+	fb.putUint(usize(c.R))
+	fb.putByte(';')
+	fb.putUint(usize(c.G))
+	fb.putByte(';')
+	fb.putUint(usize(c.B))
+	fb.putByte('m')
+}
+
+func putTokFG(fb *FrameBuf, th const *Theme, tok u8) {
 	if tok == syntax.TokComment {
-		fb.putStr("\x1b[38;2;108;112;134m") // Overlay0 italic-ish gray
+		fb.putFG(th.Comment)
 	} else if tok == syntax.TokKeyword {
-		fb.putStr("\x1b[38;2;203;166;247m") // Mauve
+		fb.putFG(th.Keyword)
 	} else if tok == syntax.TokType {
-		fb.putStr("\x1b[38;2;249;226;175m") // Yellow
+		fb.putFG(th.Type)
 	} else if tok == syntax.TokString {
-		fb.putStr("\x1b[38;2;166;227;161m") // Green
+		fb.putFG(th.String)
 	} else if tok == syntax.TokNumber {
-		fb.putStr("\x1b[38;2;250;179;135m") // Peach
+		fb.putFG(th.Number)
 	} else if tok == syntax.TokOp {
-		fb.putStr("\x1b[38;2;137;220;235m") // Sky
+		fb.putFG(th.Op)
 	} else if tok == syntax.TokMacro {
-		fb.putStr("\x1b[38;2;243;139;168m") // Red/Pink
+		fb.putFG(th.Macro)
 	} else if tok == syntax.TokHeading {
-		fb.putStr("\x1b[1;38;2;137;180;250m") // Bold Blue
+		fb.putBoldFG(th.Heading)
 	} else if tok == syntax.TokBuiltin {
-		fb.putStr("\x1b[38;2;148;226;213m") // Teal (FinCore builtins)
+		fb.putFG(th.Builtin)
 	} else if tok == syntax.TokFunc {
-		fb.putStr("\x1b[38;2;137;180;250m") // Blue (function calls)
+		fb.putFG(th.Func)
 	} else {
-		fb.putStr("\x1b[38;2;205;214;244m") // Text
+		fb.putFG(th.Text)
 	}
 }
 
@@ -194,6 +225,11 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 	fb := FrameBuf{buf: outBuf, pos: 0}
 	if vs.ScreenRows < 3 || vs.ScreenCols < 10 {
 		return 0
+	}
+	defTh := DefaultTheme()
+	var th const *Theme = &defTh
+	if vs.HasTheme {
+		th = vs.Theme
 	}
 	tw := vs.TabWidth
 	if tw == 0 {
@@ -238,7 +274,8 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 
 		if row >= totalLines {
 			// Tilde filler line (modern dim gutter)
-			fb.putStr("\x1b[48;2;30;30;46m\x1b[38;2;69;71;90m")
+			fb.putBG(th.Bg)
+			fb.putFG(th.TildeFg)
 			fb.putSpaces(gutter - 2)
 			fb.putStr("~ \x1b[K\r\n")
 			continue
@@ -259,9 +296,11 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 		}
 		// Gutter background & line number + diagnostic marker
 		if isCurRow {
-			fb.putStr("\x1b[48;2;42;43;60m\x1b[38;2;249;226;175m")
+			fb.putBG(th.CurLineBg)
+			fb.putFG(th.GutterCurFg)
 		} else {
-			fb.putStr("\x1b[48;2;30;30;46m\x1b[38;2;88;91;112m")
+			fb.putBG(th.Bg)
+			fb.putFG(th.GutterFg)
 		}
 		numW := gutter - 2
 		d := digitCount(row + 1)
@@ -270,9 +309,11 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 		}
 		fb.putUint(row + 1)
 		if rowSev == lsp.SevError {
-			fb.putStr("\x1b[38;2;243;139;168mE ")
+			fb.putFG(th.ErrorFg)
+			fb.putStr("E ")
 		} else if rowSev == lsp.SevWarning {
-			fb.putStr("\x1b[38;2;249;226;175mW ")
+			fb.putFG(th.WarningFg)
+			fb.putStr("W ")
 		} else {
 			fb.putStr("  ")
 		}
@@ -368,11 +409,11 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 				for ti := usize(0); ti < w; ti++ {
 					if visCol >= vs.ScrollCol && renderedCols < textCols {
 						if bg != lastBG {
-							putCellBG(&fb, bg)
+							putCellBG(&fb, th, bg)
 							lastBG = bg
 						}
 						if tok != lastTok {
-							putTokFG(&fb, tok)
+							putTokFG(&fb, th, tok)
 							lastTok = tok
 						}
 						fb.putByte(' ')
@@ -399,7 +440,7 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 					renderedCols++
 				} else {
 					if bg != lastBG {
-						putCellBG(&fb, bg)
+						putCellBG(&fb, th, bg)
 						lastBG = bg
 						lastTok = 255 // bg change may also change fg contrast
 					}
@@ -409,17 +450,17 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 					}
 					if bg == 4 {
 						if lastTok != 250 {
-							fb.putStr("\x1b[38;2;17;17;27m") // dark text on bright search highlight
+							fb.putFG(th.ActiveSrchFg)
 							lastTok = 250
 						}
 					} else if dSev == lsp.SevError {
-						fb.putStr("\x1b[38;2;243;139;168m")
+						fb.putFG(th.ErrorFg)
 						lastTok = 251
 					} else if dSev == lsp.SevWarning {
-						fb.putStr("\x1b[38;2;249;226;175m")
+						fb.putFG(th.WarningFg)
 						lastTok = 252
 					} else if tok != lastTok {
-						putTokFG(&fb, tok)
+						putTokFG(&fb, th, tok)
 						lastTok = tok
 					}
 					if b < 0x20 || b == 0x7F {
@@ -439,14 +480,17 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 
 		// Clear remainder of line with row background
 		if isCurRow {
-			fb.putStr("\x1b[48;2;42;43;60m\x1b[K\r\n")
+			fb.putBG(th.CurLineBg)
 		} else {
-			fb.putStr("\x1b[48;2;30;30;46m\x1b[K\r\n")
+			fb.putBG(th.Bg)
 		}
+		fb.putStr("\x1b[K\r\n")
 	}
 
 	// Status bar (row ScreenRows - 1)
-	fb.putStr("\x1b[0m\x1b[48;2;49;50;68m\x1b[38;2;205;214;244m")
+	fb.putStr("\x1b[0m")
+	fb.putBG(th.StatusBg)
+	fb.putFG(th.StatusFg)
 	var leftBuf [256]byte
 	lb := FrameBuf{buf: leftBuf[:], pos: 0}
 	lb.putStr(" ")
@@ -506,30 +550,35 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 	fb.putStr("\x1b[K\r\n")
 
 	// Prompt / message bar (row ScreenRows)
-	fb.putStr("\x1b[0m\x1b[48;2;24;24;37m\x1b[38;2;166;173;200m")
+	fb.putStr("\x1b[0m")
+	fb.putBG(th.PromptBg)
+	fb.putFG(th.PromptFg)
 	var promptCursorCol usize = 0
 	if vs.PromptMode == PromptSearch {
 		fb.putStr(" Find: ")
-		fb.putStr("\x1b[38;2;205;214;244m")
+		fb.putFG(th.PromptInput)
 		fb.putBytes(vs.PromptQuery)
 		promptCursorCol = 7 + len(vs.PromptQuery)
-		fb.putStr("\x1b[38;2;166;173;200m  [")
+		fb.putFG(th.PromptFg)
+		fb.putStr("  [")
 		fb.putUint(vs.SearchCurIdx)
 		fb.putStr("/")
 		fb.putUint(vs.SearchTotal)
 		fb.putStr("]  Enter=Next  Up/Down=Prev/Next  Esc=Done")
 	} else if vs.PromptMode == PromptGoto {
 		fb.putStr(" Go to line: ")
-		fb.putStr("\x1b[38;2;205;214;244m")
+		fb.putFG(th.PromptInput)
 		fb.putBytes(vs.PromptQuery)
 		promptCursorCol = 13 + len(vs.PromptQuery)
-		fb.putStr("\x1b[38;2;166;173;200m  (Enter=Jump  Esc=Cancel)")
+		fb.putFG(th.PromptFg)
+		fb.putStr("  (Enter=Jump  Esc=Cancel)")
 	} else if vs.PromptMode == PromptSaveAs {
 		fb.putStr(" Save as: ")
-		fb.putStr("\x1b[38;2;205;214;244m")
+		fb.putFG(th.PromptInput)
 		fb.putBytes(vs.PromptQuery)
 		promptCursorCol = 10 + len(vs.PromptQuery)
-		fb.putStr("\x1b[38;2;166;173;200m  (Enter=Save  Esc=Cancel)")
+		fb.putFG(th.PromptFg)
+		fb.putStr("  (Enter=Save  Esc=Cancel)")
 	} else if len(vs.StatusMsg) > 0 {
 		fb.putStr(" ")
 		fb.putBytes(vs.StatusMsg)
@@ -540,10 +589,11 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 			dl := vs.Diags
 			for di := usize(0); di < dl.Count; di++ {
 				if dl.Items[di].Line == vs.CursorRow {
+					fb.putByte(' ')
 					if dl.Items[di].Severity == lsp.SevError {
-						fb.putStr(" \x1b[38;2;243;139;168m")
+						fb.putFG(th.ErrorFg)
 					} else {
-						fb.putStr(" \x1b[38;2;249;226;175m")
+						fb.putFG(th.WarningFg)
 					}
 					if dl.Items[di].CodeLen > 0 {
 						fb.putBytes(dl.Items[di].Code[:usize(dl.Items[di].CodeLen)])
@@ -567,7 +617,7 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 
 	// Floating TrueColor Hover popup (Alt+K) positioned cleanly above or below cursor
 	if len(vs.HoverText) > 0 && vs.PromptMode == PromptNone && textRows >= 6 && vs.ScreenCols >= 30 {
-		renderHoverPopup(&fb, vs, textRows, gutter)
+		renderHoverPopup(&fb, vs, th, textRows, gutter)
 	}
 
 	// Position terminal cursor
@@ -600,23 +650,23 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 	return fb.pos
 }
 
-func putCellBG(fb *FrameBuf, bg u8) {
+func putCellBG(fb *FrameBuf, th const *Theme, bg u8) {
 	if bg == 1 {
-		fb.putStr("\x1b[48;2;42;43;60m") // subtle current line
+		fb.putBG(th.CurLineBg)
 	} else if bg == 2 {
-		fb.putStr("\x1b[48;2;69;71;90m") // selection
+		fb.putBG(th.SelectionBg)
 	} else if bg == 3 {
-		fb.putStr("\x1b[48;2;88;75;50m") // other search match
+		fb.putBG(th.SearchBg)
 	} else if bg == 4 {
-		fb.putStr("\x1b[48;2;249;226;175m") // active search match (bright yellow)
+		fb.putBG(th.ActiveSrchBg)
 	} else if bg == 5 {
-		fb.putStr("\x1b[48;2;88;91;112m") // matching bracket
+		fb.putBG(th.BracketBg)
 	} else {
-		fb.putStr("\x1b[48;2;30;30;46m") // Catppuccin Mocha base
+		fb.putBG(th.Bg)
 	}
 }
 
-func renderHoverPopup(fb *FrameBuf, vs *ViewState, textRows usize, gutter usize) {
+func renderHoverPopup(fb *FrameBuf, vs *ViewState, th const *Theme, textRows usize, gutter usize) {
 	// Split HoverText into up to 8 visible lines (stripping markdown backticks ```)
 	var lineStarts [8]usize
 	var lineLens [8]usize
@@ -683,7 +733,10 @@ func renderHoverPopup(fb *FrameBuf, vs *ViewState, textRows usize, gutter usize)
 	fb.putUint(topRow)
 	fb.putStr(";")
 	fb.putUint(leftCol)
-	fb.putStr("H\x1b[48;2;49;50;68m\x1b[38;2;137;180;250m+- Hover ")
+	fb.putStr("H")
+	fb.putBG(th.HoverBg)
+	fb.putFG(th.HoverBorder)
+	fb.putStr("+- Hover ")
 	remTop := usize(0)
 	if boxW > 10 {
 		remTop = boxW - 10
@@ -699,7 +752,11 @@ func renderHoverPopup(fb *FrameBuf, vs *ViewState, textRows usize, gutter usize)
 		fb.putUint(topRow + 1 + li)
 		fb.putStr(";")
 		fb.putUint(leftCol)
-		fb.putStr("H\x1b[48;2;49;50;68m\x1b[38;2;137;180;250m| \x1b[38;2;205;214;244m")
+		fb.putStr("H")
+		fb.putBG(th.HoverBg)
+		fb.putFG(th.HoverBorder)
+		fb.putStr("| ")
+		fb.putFG(th.HoverFg)
 		ll := lineLens[li]
 		if ll > boxW-4 {
 			ll = boxW - 4
@@ -708,7 +765,9 @@ func renderHoverPopup(fb *FrameBuf, vs *ViewState, textRows usize, gutter usize)
 		if boxW > ll+4 {
 			fb.putSpaces(boxW - ll - 4)
 		}
-		fb.putStr(" \x1b[38;2;137;180;250m|")
+		fb.putByte(' ')
+		fb.putFG(th.HoverBorder)
+		fb.putByte('|')
 	}
 
 	// Bottom border
@@ -716,7 +775,10 @@ func renderHoverPopup(fb *FrameBuf, vs *ViewState, textRows usize, gutter usize)
 	fb.putUint(topRow + 1 + nLines)
 	fb.putStr(";")
 	fb.putUint(leftCol)
-	fb.putStr("H\x1b[48;2;49;50;68m\x1b[38;2;137;180;250m+")
+	fb.putStr("H")
+	fb.putBG(th.HoverBg)
+	fb.putFG(th.HoverBorder)
+	fb.putByte('+')
 	if boxW > 2 {
 		for k := usize(0); k < boxW-2; k++ {
 			fb.putByte('-')

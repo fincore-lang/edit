@@ -11,6 +11,7 @@ import (
 	"github.com/fincore-lang/edit/buffer"
 	"github.com/fincore-lang/edit/input"
 	"github.com/fincore-lang/edit/lsp"
+	"github.com/fincore-lang/edit/render"
 	"github.com/fincore-lang/edit/syntax"
 	"github.com/fincore-lang/edit/term"
 )
@@ -131,7 +132,7 @@ func openTargetFile(
 		}
 		ed.Cursor = pos
 	}
-	ed.CenterCursor()
+	ed.EnsureVisible()
 
 	if lspCli.Active && ed.Lang == syntax.LangFinCore {
 		ed.LspSyncVer = ed.Buf.Version()
@@ -142,6 +143,40 @@ func openTargetFile(
 	mn := formatTo(msg[:], "Opened %s:%d (Alt+Left / Ctrl+O back)", ed.FileName[:ed.FileNameLen], u64(row+1))
 	ed.SetStatus(msg[:mn])
 	ed.NeedRedraw = true
+}
+
+// loadOmarchyTheme reads Omarchy's active `colors.toml` (trying ~/.local/state first,
+// then ~/.config as fallback) and updates `dst` only when its content hash changes.
+func loadOmarchyTheme(sys Syscall, env Env, dst *render.Theme, lastHash *u64) bool with Div, Unsafe {
+	homeStr, ok := env.GetEnv("HOME")
+	if !ok {
+		return false
+	}
+	home := const []byte(homeStr)
+	if len(home) == 0 || len(home) > 400 {
+		return false
+	}
+	var pathBuf [512]byte
+	var raw [4096]byte
+	pn := formatTo(pathBuf[:], "%s/.local/state/omarchy/current/theme/colors.toml", home)
+	nRead, errno := term.ReadFile(sys, pathBuf[:pn], raw[:])
+	if errno != 0 || nRead == 0 {
+		pn = formatTo(pathBuf[:], "%s/.config/omarchy/current/theme/colors.toml", home)
+		nRead, errno = term.ReadFile(sys, pathBuf[:pn], raw[:])
+		if errno != 0 || nRead == 0 {
+			return false
+		}
+	}
+	h := render.HashThemeBytes(raw[:nRead])
+	if h == *lastHash {
+		return false
+	}
+	if th, tok := render.ParseOmarchyColors(raw[:nRead]); tok {
+		*dst = th
+		*lastHash = h
+		return true
+	}
+	return false
 }
 
 func saveEditorFile(ed *Editor, sys Syscall) with Div, Unsafe {
@@ -251,6 +286,9 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 			ClipBuf: clipBacking,
 		}
 		ed.InitDefaults(rows, cols)
+		var themeHash u64 = 0
+		var themeTicks u32 = 0
+		_ = loadOmarchyTheme(sys, env, &ed.Theme, &themeHash)
 
 		if fileArgLen > 0 {
 			ed.SetFileName(fileArg[:fileArgLen])
@@ -355,6 +393,14 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 						ed.IdleTicks = 0
 						ed.LspSyncVer = ed.Buf.Version()
 						lspCli.SendDidChange(sys, ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
+					}
+				}
+				// Poll Omarchy colors.toml (~1s idle) for live theme switches across symlink swaps
+				themeTicks++
+				if themeTicks >= 20 {
+					themeTicks = 0
+					if loadOmarchyTheme(sys, env, &ed.Theme, &themeHash) {
+						ed.NeedRedraw = true
 					}
 				}
 				continue

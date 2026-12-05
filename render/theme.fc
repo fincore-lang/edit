@@ -1,0 +1,461 @@
+package render pure
+
+// RGB holds a 24-bit TrueColor channel triple.
+type RGB struct {
+	R u8
+	G u8
+	B u8
+}
+
+// Theme holds all TrueColor palette entries used by RenderFrame.
+// Populated either from Omarchy's `~/.local/state/omarchy/current/theme/colors.toml`
+// or from the built-in Catppuccin Mocha fallback (`DefaultTheme`).
+type Theme struct {
+	Bg           RGB // main editor background
+	CurLineBg    RGB // active line & active gutter background
+	SelectionBg  RGB // selected text background
+	SearchBg     RGB // inactive search match background
+	ActiveSrchBg RGB // active search match background
+	ActiveSrchFg RGB // contrasting text on active search match
+	BracketBg    RGB // matching bracket background
+	StatusBg     RGB // status bar background
+	StatusFg     RGB // status bar foreground
+	PromptBg     RGB // bottom prompt / message bar background
+	PromptFg     RGB // prompt label / hint foreground
+	PromptInput  RGB // prompt active input text
+	GutterFg     RGB // inactive line numbers
+	GutterCurFg  RGB // active line number
+	TildeFg      RGB // '~' filler lines past EOF
+	HoverBg      RGB // floating LSP hover popup background
+	HoverBorder  RGB // floating LSP hover popup border & title
+	HoverFg      RGB // floating LSP hover popup text
+
+	Text      RGB // TokNormal
+	Comment   RGB // TokComment
+	Keyword   RGB // TokKeyword
+	Type      RGB // TokType
+	String    RGB // TokString
+	Number    RGB // TokNumber
+	Op        RGB // TokOp
+	Macro     RGB // TokMacro
+	Heading   RGB // TokHeading
+	Builtin   RGB // TokBuiltin
+	Func      RGB // TokFunc
+	ErrorFg   RGB // LSP error marker / underline / bottom bar
+	WarningFg RGB // LSP warning marker / underline / bottom bar
+}
+
+func rgb(r u8, g u8, b u8) RGB {
+	return RGB{R: r, G: g, B: b}
+}
+
+// blendRGB blends `pctA` percent (0..100) of `a` with `(100 - pctA)` percent of `b`.
+func blendRGB(a RGB, b RGB, pctA u32) RGB {
+	pa := pctA
+	if pa > 100 {
+		pa = 100
+	}
+	pb := 100 - pa
+	return RGB{
+		R: u8((u32(a.R)*pa + u32(b.R)*pb) / 100),
+		G: u8((u32(a.G)*pa + u32(b.G)*pb) / 100),
+		B: u8((u32(a.B)*pa + u32(b.B)*pb) / 100),
+	}
+}
+
+// DefaultTheme returns the built-in Catppuccin Mocha palette (fallback when no Omarchy theme is present).
+func DefaultTheme() Theme {
+	return Theme{
+		Bg:           rgb(30, 30, 46),
+		CurLineBg:    rgb(42, 43, 60),
+		SelectionBg:  rgb(69, 71, 90),
+		SearchBg:     rgb(88, 75, 50),
+		ActiveSrchBg: rgb(249, 226, 175),
+		ActiveSrchFg: rgb(17, 17, 27),
+		BracketBg:    rgb(88, 91, 112),
+		StatusBg:     rgb(49, 50, 68),
+		StatusFg:     rgb(205, 214, 244),
+		PromptBg:     rgb(24, 24, 37),
+		PromptFg:     rgb(166, 173, 200),
+		PromptInput:  rgb(205, 214, 244),
+		GutterFg:     rgb(88, 91, 112),
+		GutterCurFg:  rgb(249, 226, 175),
+		TildeFg:      rgb(69, 71, 90),
+		HoverBg:      rgb(49, 50, 68),
+		HoverBorder:  rgb(137, 180, 250),
+		HoverFg:      rgb(205, 214, 244),
+
+		Text:      rgb(205, 214, 244),
+		Comment:   rgb(108, 112, 134),
+		Keyword:   rgb(203, 166, 247),
+		Type:      rgb(249, 226, 175),
+		String:    rgb(166, 227, 161),
+		Number:    rgb(250, 179, 135),
+		Op:        rgb(137, 220, 235),
+		Macro:     rgb(243, 139, 168),
+		Heading:   rgb(137, 180, 250),
+		Builtin:   rgb(148, 226, 213),
+		Func:      rgb(137, 180, 250),
+		ErrorFg:   rgb(243, 139, 168),
+		WarningFg: rgb(249, 226, 175),
+	}
+}
+
+func hexVal(b byte) (u8, bool) {
+	if b >= '0' && b <= '9' {
+		return b - '0', true
+	}
+	if b >= 'a' && b <= 'f' {
+		return b - 'a' + 10, true
+	}
+	if b >= 'A' && b <= 'F' {
+		return b - 'A' + 10, true
+	}
+	return 0, false
+}
+
+// parseHexRGB parses "#RRGGBB" or "RRGGBB" into an RGB triple.
+func parseHexRGB(s const []byte) (RGB, bool) {
+	p := usize(0)
+	if len(s) > 0 && s[0] == '#' {
+		p = 1
+	}
+	if len(s)-p < 6 {
+		return RGB{}, false
+	}
+	r1, ok1 := hexVal(s[p])
+	r2, ok2 := hexVal(s[p+1])
+	g1, ok3 := hexVal(s[p+2])
+	g2, ok4 := hexVal(s[p+3])
+	b1, ok5 := hexVal(s[p+4])
+	b2, ok6 := hexVal(s[p+5])
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+		return RGB{}, false
+	}
+	return RGB{
+		R: (r1 << 4) | r2,
+		G: (g1 << 4) | g2,
+		B: (b1 << 4) | b2,
+	}, true
+}
+
+func eqKey(a const []byte, lit string) bool {
+	b := const []byte(lit)
+	if len(a) != len(b) {
+		return false
+	}
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseOmarchyColors parses Omarchy's `colors.toml` (both modern semantic keys like
+// `background`/`lighter_background`/`accent`/`magenta` and legacy `color0..15` keys)
+// into a complete dark- or light-aware editor Theme.
+func ParseOmarchyColors(toml const []byte) (Theme, bool) {
+	th := DefaultTheme()
+
+	var bg RGB = th.Bg
+	var hasBg bool = false
+	var lightBg RGB = th.CurLineBg
+	var hasLightBg bool = false
+	var darkBg RGB = th.PromptBg
+	var hasDarkBg bool = false
+	var selBg RGB = th.SelectionBg
+	var hasSelBg bool = false
+	var muted RGB = th.GutterFg
+	var hasMuted bool = false
+
+	var fg RGB = th.Text
+	var hasFg bool = false
+	var darkFg RGB = th.Comment
+	var hasDarkFg bool = false
+	var lightFg RGB = th.PromptFg
+	var hasLightFg bool = false
+	var brightFg RGB = th.PromptInput
+	var hasBrightFg bool = false
+	var accent RGB = th.HoverBorder
+	var hasAccent bool = false
+
+	var red RGB = th.ErrorFg
+	var hasRed bool = false
+	var yellow RGB = th.Type
+	var hasYellow bool = false
+	var orange RGB = th.Number
+	var hasOrange bool = false
+	var green RGB = th.String
+	var hasGreen bool = false
+	var cyan RGB = th.Op
+	var hasCyan bool = false
+	var blue RGB = th.Func
+	var hasBlue bool = false
+	var magenta RGB = th.Keyword
+	var hasMagenta bool = false
+	var brightCyan RGB = th.Builtin
+	var hasBrightCyan bool = false
+	var brightYellow RGB = th.Number
+	var hasBrightYellow bool = false
+	var brightBlue RGB = th.Heading
+	var hasBrightBlue bool = false
+
+	parsedCount := usize(0)
+	n := len(toml)
+	pos := usize(0)
+	for step := usize(0); step < 256 && pos < n; step++ {
+		// Find end of line
+		eol := pos
+		for s2 := usize(0); s2 < 512 && eol < n; s2++ {
+			if toml[eol] == '\n' {
+				break
+			}
+			eol++
+		}
+		line := toml[pos:eol]
+		pos = eol + 1
+
+		// Trim leading whitespace
+		kStart := usize(0)
+		for s2 := usize(0); s2 < len(line) && kStart < len(line); s2++ {
+			b := line[kStart]
+			if b != ' ' && b != '\t' && b != '\r' {
+				break
+			}
+			kStart++
+		}
+		if kStart >= len(line) || line[kStart] == '#' || line[kStart] == '[' {
+			continue
+		}
+		// Find '='
+		eqIdx := kStart
+		foundEq := false
+		for s2 := usize(0); s2 < len(line) && eqIdx < len(line); s2++ {
+			if line[eqIdx] == '=' {
+				foundEq = true
+				break
+			}
+			eqIdx++
+		}
+		if !foundEq {
+			continue
+		}
+		// Trim trailing whitespace on key
+		kEnd := eqIdx
+		for s2 := usize(0); s2 < eqIdx && kEnd > kStart; s2++ {
+			b := line[kEnd-1]
+			if b != ' ' && b != '\t' {
+				break
+			}
+			kEnd--
+		}
+		key := line[kStart:kEnd]
+
+		// Extract quoted value `"..."` or `'...'`
+		vStart := eqIdx + 1
+		for s2 := usize(0); s2 < len(line) && vStart < len(line); s2++ {
+			b := line[vStart]
+			if b != ' ' && b != '\t' {
+				break
+			}
+			vStart++
+		}
+		if vStart >= len(line) {
+			continue
+		}
+		quote := line[vStart]
+		if quote != '"' && quote != '\'' {
+			continue
+		}
+		vStart++
+		vEnd := vStart
+		for s2 := usize(0); s2 < len(line) && vEnd < len(line); s2++ {
+			if line[vEnd] == quote {
+				break
+			}
+			vEnd++
+		}
+		val := line[vStart:vEnd]
+		c, ok := parseHexRGB(val)
+		if !ok {
+			continue
+		}
+		parsedCount++
+
+		if eqKey(key, "background") {
+			bg = c
+			hasBg = true
+		} else if eqKey(key, "lighter_background") {
+			lightBg = c
+			hasLightBg = true
+		} else if eqKey(key, "dark_background") {
+			darkBg = c
+			hasDarkBg = true
+		} else if eqKey(key, "selection") || eqKey(key, "selection_background") {
+			selBg = c
+			hasSelBg = true
+		} else if eqKey(key, "muted") || eqKey(key, "color8") {
+			if !hasMuted || eqKey(key, "muted") {
+				muted = c
+				hasMuted = true
+			}
+		} else if eqKey(key, "foreground") {
+			fg = c
+			hasFg = true
+		} else if eqKey(key, "dark_foreground") {
+			darkFg = c
+			hasDarkFg = true
+		} else if eqKey(key, "light_foreground") {
+			lightFg = c
+			hasLightFg = true
+		} else if eqKey(key, "bright_foreground") || eqKey(key, "color15") {
+			if !hasBrightFg || eqKey(key, "bright_foreground") {
+				brightFg = c
+				hasBrightFg = true
+			}
+		} else if eqKey(key, "accent") {
+			accent = c
+			hasAccent = true
+		} else if eqKey(key, "red") || eqKey(key, "color1") {
+			if !hasRed || eqKey(key, "red") {
+				red = c
+				hasRed = true
+			}
+		} else if eqKey(key, "yellow") || eqKey(key, "color3") {
+			if !hasYellow || eqKey(key, "yellow") {
+				yellow = c
+				hasYellow = true
+			}
+		} else if eqKey(key, "orange") {
+			orange = c
+			hasOrange = true
+		} else if eqKey(key, "green") || eqKey(key, "color2") {
+			if !hasGreen || eqKey(key, "green") {
+				green = c
+				hasGreen = true
+			}
+		} else if eqKey(key, "cyan") || eqKey(key, "color6") {
+			if !hasCyan || eqKey(key, "cyan") {
+				cyan = c
+				hasCyan = true
+			}
+		} else if eqKey(key, "blue") || eqKey(key, "color4") {
+			if !hasBlue || eqKey(key, "blue") {
+				blue = c
+				hasBlue = true
+			}
+		} else if eqKey(key, "magenta") || eqKey(key, "color5") {
+			if !hasMagenta || eqKey(key, "magenta") {
+				magenta = c
+				hasMagenta = true
+			}
+		} else if eqKey(key, "bright_cyan") || eqKey(key, "color14") {
+			if !hasBrightCyan || eqKey(key, "bright_cyan") {
+				brightCyan = c
+				hasBrightCyan = true
+			}
+		} else if eqKey(key, "bright_yellow") || eqKey(key, "color11") {
+			if !hasBrightYellow || eqKey(key, "bright_yellow") {
+				brightYellow = c
+				hasBrightYellow = true
+			}
+		} else if eqKey(key, "bright_blue") || eqKey(key, "color12") {
+			if !hasBrightBlue || eqKey(key, "bright_blue") {
+				brightBlue = c
+				hasBrightBlue = true
+			}
+		}
+	}
+
+	if parsedCount == 0 || !hasBg || !hasFg {
+		return th, false
+	}
+
+	// Derive missing surface colors smoothly for both dark & light themes
+	if !hasLightBg {
+		lightBg = blendRGB(fg, bg, 8)
+	}
+	if !hasDarkBg {
+		darkBg = blendRGB(bg, lightBg, 70)
+	}
+	if !hasSelBg {
+		selBg = blendRGB(fg, bg, 18)
+	}
+	if !hasMuted {
+		muted = blendRGB(fg, bg, 35)
+	}
+	if !hasDarkFg {
+		darkFg = blendRGB(fg, bg, 50)
+	}
+	if !hasLightFg {
+		lightFg = fg
+	}
+	if !hasBrightFg {
+		brightFg = fg
+	}
+	if !hasAccent {
+		if hasBlue {
+			accent = blue
+		} else {
+			accent = fg
+		}
+	}
+	if !hasOrange {
+		if hasBrightYellow {
+			orange = brightYellow
+		} else {
+			orange = yellow
+		}
+	}
+	if !hasBrightCyan {
+		brightCyan = cyan
+	}
+	if !hasBrightBlue {
+		brightBlue = accent
+	}
+
+	th.Bg = bg
+	th.CurLineBg = lightBg
+	th.SelectionBg = selBg
+	th.SearchBg = blendRGB(yellow, bg, 28)
+	th.ActiveSrchBg = yellow
+	th.ActiveSrchFg = bg
+	th.BracketBg = muted
+	th.StatusBg = blendRGB(selBg, lightBg, 55)
+	th.StatusFg = brightFg
+	th.PromptBg = darkBg
+	th.PromptFg = lightFg
+	th.PromptInput = brightFg
+	th.GutterFg = darkFg
+	th.GutterCurFg = accent
+	th.TildeFg = muted
+	th.HoverBg = blendRGB(selBg, lightBg, 50)
+	th.HoverBorder = accent
+	th.HoverFg = brightFg
+
+	th.Text = fg
+	th.Comment = darkFg
+	th.Keyword = magenta
+	th.Type = yellow
+	th.String = green
+	th.Number = orange
+	th.Op = cyan
+	th.Macro = red
+	th.Heading = brightBlue
+	th.Builtin = brightCyan
+	th.Func = blue
+	th.ErrorFg = red
+	th.WarningFg = yellow
+	return th, true
+}
+
+// HashThemeBytes computes a fast FNV-1a 64-bit hash to detect live theme changes.
+func HashThemeBytes(data const []byte) u64 {
+	var h u64 = 14695981039346656037
+	for i := usize(0); i < len(data); i++ {
+		h ^= u64(data[i])
+		h *= 1099511628211
+	}
+	return h
+}
