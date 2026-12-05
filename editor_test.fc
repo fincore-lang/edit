@@ -132,3 +132,59 @@ func TestEditorEndToEndTypingAutoIndentSelectionUndoSearchAndRender(t *testing.T
 	t.Assert(containsBytes(frameBuf[:nFrame], "+- Hover"), "floating LSP hover popup rendered")
 	t.Assert(containsBytes(frameBuf[:nFrame], "E2001: bad return"), "bottom bar shows current-line diagnostic")
 }
+
+func TestDefinitionJumpCentersViewport(t *testing.T) {
+	var textRaw [4096]byte
+	var lineRaw [256]u32
+	var undoOps [64]buffer.UndoOp
+	var undoPay [512]byte
+	var clipRaw [256]byte
+	var frameBuf [16384]byte
+
+	ed := Editor{
+		Buf:     buffer.NewGapBuf(textRaw[:]),
+		Lines:   buffer.NewLineIndex(lineRaw[:]),
+		Hist:    buffer.NewHistory(undoOps[:], undoPay[:]),
+		ClipBuf: clipRaw[:],
+	}
+	// 24 rows total => 22 text rows, half = 11
+	ed.InitDefaults(24, 80)
+	ed.SetFileName(const []byte("big.fc"))
+
+	// Build a 100-line file
+	var src [2048]byte
+	pos := usize(0)
+	for i := usize(0); i < 100; i++ {
+		pos += formatTo(src[pos:], "line_%d()\n", u64(i))
+	}
+	_ = ed.Buf.Load(src[:pos])
+	ed.Lines.Sync(&ed.Buf)
+	ed.LspActive = true
+
+	// 1. Definition jump to line 50 (0-based) should center it at ScrollRow = 50 - 11 = 39
+	var pm lsp.ParsedMsg
+	lsp.ParseMessage(
+		const []byte("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"uri\":\"file:///big.fc\",\"range\":{\"start\":{\"line\":50,\"character\":2},\"end\":{\"line\":50,\"character\":6}}}}"),
+		0, 7, &ed.Diags, &pm,
+	)
+	ed.ApplyLspMsg(&pm)
+	t.AssertEqUint(u64(ed.ScrollRow), 39, "definition at line 50 centers at ScrollRow=39")
+	_ = ed.Render(frameBuf[:])
+	t.AssertEqUint(u64(ed.ScrollRow), 39, "Render preserves centered ScrollRow=39")
+
+	// 2. Definition near top (line 4) clamps ScrollRow to 0
+	lsp.ParseMessage(
+		const []byte("{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"uri\":\"file:///big.fc\",\"range\":{\"start\":{\"line\":4,\"character\":0},\"end\":{\"line\":4,\"character\":4}}}}"),
+		0, 8, &ed.Diags, &pm,
+	)
+	ed.ApplyLspMsg(&pm)
+	t.AssertEqUint(u64(ed.ScrollRow), 0, "definition near top clamps ScrollRow=0")
+
+	// 3. Definition near bottom (line 94 of 101 lines) clamps to maxScroll = 101 - 22 = 79
+	lsp.ParseMessage(
+		const []byte("{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"uri\":\"file:///big.fc\",\"range\":{\"start\":{\"line\":94,\"character\":0},\"end\":{\"line\":94,\"character\":4}}}}"),
+		0, 9, &ed.Diags, &pm,
+	)
+	ed.ApplyLspMsg(&pm)
+	t.AssertEqUint(u64(ed.ScrollRow), 79, "definition near EOF clamps ScrollRow to maxScroll=79")
+}

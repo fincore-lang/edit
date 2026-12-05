@@ -131,7 +131,7 @@ func openTargetFile(
 		}
 		ed.Cursor = pos
 	}
-	ed.EnsureVisible()
+	ed.CenterCursor()
 
 	if lspCli.Active && ed.Lang == syntax.LangFinCore {
 		ed.LspSyncVer = ed.Buf.Version()

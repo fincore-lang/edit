@@ -208,6 +208,32 @@ func (ed *Editor) JumpToLine(line1Based usize) {
 	ed.Cursor = ed.Lines.LineStart(row)
 	ed.HasAnchor = false
 	ed.HasDesired = false
+	ed.CenterCursor()
+}
+
+// CenterCursor scrolls vertically so the cursor line sits in the middle of the
+// text viewport (clamped cleanly to file bounds), then ensures horizontal visibility.
+func (ed *Editor) CenterCursor() {
+	ed.Lines.Sync(&ed.Buf)
+	if ed.ScreenRows >= 3 {
+		textRows := ed.ScreenRows - 2
+		total := ed.Lines.LineCount()
+		row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+		half := textRows / 2
+		if row > half {
+			ed.ScrollRow = row - half
+		} else {
+			ed.ScrollRow = 0
+		}
+		if total > textRows {
+			maxScroll := total - textRows
+			if ed.ScrollRow > maxScroll {
+				ed.ScrollRow = maxScroll
+			}
+		} else {
+			ed.ScrollRow = 0
+		}
+	}
 	ed.EnsureVisible()
 }
 
@@ -410,7 +436,7 @@ func (ed *Editor) JumpBack() {
 		ed.HasAnchor = false
 		ed.HasDesired = false
 		ed.HoverLen = 0
-		ed.EnsureVisible()
+		ed.CenterCursor()
 		ed.SetStatusStr("Jumped back")
 		return
 	}
@@ -475,7 +501,7 @@ func (ed *Editor) ApplyLspMsg(msg *lsp.ParsedMsg) {
 			ed.HasAnchor = false
 			ed.HasDesired = false
 			ed.HoverLen = 0
-			ed.EnsureVisible()
+			ed.CenterCursor()
 			var sb [96]byte
 			sn := formatTo(sb[:], "Jumped to Ln %d, Col %d (Alt+Left back)", u64(msg.DefLine+1), u64(msg.DefCol+1))
 			ed.SetStatus(sb[:sn])
