@@ -122,8 +122,10 @@ func classifyWord(lang u8, w const []byte) u8 {
 			strings.EqualStr(w, "any") || strings.EqualStr(w, "Stdio") || strings.EqualStr(w, "FS") || strings.EqualStr(w, "Env") ||
 			strings.EqualStr(w, "Net") || strings.EqualStr(w, "Clock") || strings.EqualStr(w, "Signals") || strings.EqualStr(w, "Syscall") ||
 			strings.EqualStr(w, "Mem") || strings.EqualStr(w, "Guarded") || strings.EqualStr(w, "Unsafe") || strings.EqualStr(w, "Exec") ||
+			strings.EqualStr(w, "Globals") || strings.EqualStr(w, "Pure") || strings.EqualStr(w, "Slab") || strings.EqualStr(w, "Proc") ||
 			strings.EqualStr(w, "Conn") || strings.EqualStr(w, "Listener") || strings.EqualStr(w, "Context") || strings.EqualStr(w, "Scope") ||
-			strings.EqualStr(w, "FiberScope") || strings.EqualStr(w, "ParScope") || strings.EqualStr(w, "Atomic") || strings.EqualStr(w, "Slot") {
+			strings.EqualStr(w, "FiberScope") || strings.EqualStr(w, "ParScope") || strings.EqualStr(w, "Atomic") || strings.EqualStr(w, "Slot") ||
+			strings.EqualStr(w, "Signal") || strings.EqualStr(w, "CancelFunc") || strings.EqualStr(w, "ExitStatus") {
 			return TokType
 		}
 		if strings.EqualStr(w, "len") || strings.EqualStr(w, "cap") || strings.EqualStr(w, "copy") || strings.EqualStr(w, "formatTo") ||
@@ -134,7 +136,9 @@ func classifyWord(lang u8, w const []byte) u8 {
 			strings.EqualStr(w, "NewContext") || strings.EqualStr(w, "NewScope") || strings.EqualStr(w, "NewFiberScope") ||
 			strings.EqualStr(w, "NewParScope") || strings.EqualStr(w, "Cancelled") || strings.EqualStr(w, "spirvBytes") ||
 			strings.EqualStr(w, "wgslSource") || strings.EqualStr(w, "cFuncPtr") || strings.EqualStr(w, "mmioRead8") ||
-			strings.EqualStr(w, "mmioWrite8") || strings.EqualStr(w, "mmioRead32") || strings.EqualStr(w, "mmioWrite32") {
+			strings.EqualStr(w, "mmioWrite8") || strings.EqualStr(w, "mmioRead16") || strings.EqualStr(w, "mmioWrite16") ||
+			strings.EqualStr(w, "mmioRead32") || strings.EqualStr(w, "mmioWrite32") ||
+			strings.EqualStr(w, "FiberPark") || strings.EqualStr(w, "FiberParkTimeout") || strings.EqualStr(w, "FiberWake") || strings.EqualStr(w, "FiberYield") {
 			return TokBuiltin
 		}
 		return TokNormal
