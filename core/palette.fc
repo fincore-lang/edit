@@ -225,9 +225,7 @@ func parseDeclLine(line const []byte, lang u8) (u8, usize, usize) {
 		return 0, 0, 0
 	}
 	p := usize(0)
-	if strings.HasPrefixStr(line[p:], "driver ") {
-		p += 7
-	} else if strings.HasPrefixStr(line[p:], "export ") {
+	if strings.HasPrefixStr(line[p:], "export ") {
 		p += 7
 	} else if strings.HasPrefixStr(line[p:], "pub ") {
 		p += 4

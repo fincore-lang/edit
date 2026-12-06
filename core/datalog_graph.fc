@@ -286,7 +286,7 @@ func ScanBufferCodeGraph(buf *buffer.SumTree, lines *buffer.LineIndex, lang u8, 
 			curFn = fnID
 			hasCur = true
 			g.DirectCaps[usize(curFn)] |= detectLineCaps(line)
-			if strings.HasPrefixStr(line, "export ") || strings.HasPrefixStr(line, "driver ") {
+			if strings.HasPrefixStr(line, "export ") {
 				_ = g.Entries.Insert(curFn)
 			}
 			continue
@@ -330,7 +330,7 @@ func ScanBytesCodeGraph(src const []byte, lang u8, fileIdx u16, ws const *Worksp
 				curFn = fnID
 				hasCur = true
 				g.DirectCaps[usize(curFn)] |= detectLineCaps(line)
-				if strings.HasPrefixStr(line, "export ") || strings.HasPrefixStr(line, "driver ") {
+				if strings.HasPrefixStr(line, "export ") {
 					_ = g.Entries.Insert(curFn)
 				}
 			} else if hasCur {

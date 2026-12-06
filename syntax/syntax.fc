@@ -102,7 +102,7 @@ func isHex(b byte) bool {
 
 func classifyWord(lang u8, w const []byte) u8 {
 	if lang == LangFinCore {
-		if strings.EqualStr(w, "package") || strings.EqualStr(w, "import") || strings.EqualStr(w, "func") || strings.EqualStr(w, "driver") ||
+		if strings.EqualStr(w, "package") || strings.EqualStr(w, "import") || strings.EqualStr(w, "func") ||
 			strings.EqualStr(w, "type") || strings.EqualStr(w, "struct") || strings.EqualStr(w, "enum") || strings.EqualStr(w, "trait") ||
 			strings.EqualStr(w, "effect") || strings.EqualStr(w, "handle") || strings.EqualStr(w, "resume") || strings.EqualStr(w, "with") ||
 			strings.EqualStr(w, "pure") || strings.EqualStr(w, "scoped") || strings.EqualStr(w, "linear") || strings.EqualStr(w, "const") ||
@@ -121,7 +121,7 @@ func classifyWord(lang u8, w const []byte) u8 {
 			strings.EqualStr(w, "bool") || strings.EqualStr(w, "byte") || strings.EqualStr(w, "string") || strings.EqualStr(w, "error") ||
 			strings.EqualStr(w, "any") || strings.EqualStr(w, "Stdio") || strings.EqualStr(w, "FS") || strings.EqualStr(w, "Env") ||
 			strings.EqualStr(w, "Net") || strings.EqualStr(w, "Clock") || strings.EqualStr(w, "Signals") || strings.EqualStr(w, "Syscall") ||
-			strings.EqualStr(w, "Mem") || strings.EqualStr(w, "Div") || strings.EqualStr(w, "Unsafe") || strings.EqualStr(w, "Exec") ||
+			strings.EqualStr(w, "Mem") || strings.EqualStr(w, "Guarded") || strings.EqualStr(w, "Unsafe") || strings.EqualStr(w, "Exec") ||
 			strings.EqualStr(w, "Conn") || strings.EqualStr(w, "Listener") || strings.EqualStr(w, "Context") || strings.EqualStr(w, "Scope") ||
 			strings.EqualStr(w, "FiberScope") || strings.EqualStr(w, "ParScope") || strings.EqualStr(w, "Atomic") || strings.EqualStr(w, "Slot") {
 			return TokType
