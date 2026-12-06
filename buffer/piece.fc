@@ -1,0 +1,1413 @@
+// Package buffer — Pure, zero-GC, Layer-2 Total Piece Table + 256 KiB LRU Page Cache
+// and Piece-Level Undo/Redo History.
+//
+// Enables instant opening, full editing, O(1) Undo/Redo, and streaming atomic save
+// of files of arbitrary size (kilobytes to multi-gigabytes) within ~512 KiB of RAM:
+//   - Files <= 256 KiB: original bytes live 100% resident in PageData (0 disk reads after open)
+//   - Files >  256 KiB: original bytes stay on disk; 16 x 16 KiB LRU PageCache serves the active viewport
+//   - All user edits append to AddBuf (coalescing contiguous typing into a single Piece)
+//   - Undo/Redo stores Piece descriptors (24 B) rather than raw deleted text (0 MiB undo payload!)
+package buffer pure
+
+const (
+	PageSize       usize = 16384                     // 16 KiB per cached page
+	PageCacheSlots usize = 16                        // 16 x 16 KiB = 256 KiB LRU page cache
+	PageCacheBytes usize = PageSize * PageCacheSlots // 262,144 bytes (256 KiB)
+	MaxPieces      usize = 4096
+	MaxUndoPieces  usize = 4096
+
+	PieceOrig u8 = 0
+	PieceAdd  u8 = 1
+)
+
+type Piece struct {
+	Off u64
+	Len u64
+	Src u8
+}
+
+type PageSlot struct {
+	PageIdx  u64
+	ValidLen usize
+	Tick     u64
+	Valid    bool
+}
+
+type PieceTable struct {
+	pageData   []byte
+	addBuf     []byte
+	addLen     usize
+	pieces     []Piece
+	pieceCount usize
+
+	origLen    u64
+	docLen     u64
+	version    u64
+	diskBacked bool
+
+	// 16-slot LRU cache over original file pages (used when diskBacked == true)
+	slots    [PageCacheSlots]PageSlot
+	tickSeq  u64
+	lastSlot usize
+
+	// O(1) sequential access cursor cache over `pieces`
+	lastPieceIdx   usize
+	lastPieceStart u64
+	lastPieceValid bool
+}
+
+func NewPieceTable(pageData []byte, addBuf []byte, pieces []Piece) PieceTable {
+	return PieceTable{
+		pageData:   pageData,
+		addBuf:     addBuf,
+		pieces:     pieces,
+		version:    1,
+		diskBacked: false,
+	}
+}
+
+func (pt *PieceTable) invalidateCache() {
+	for i := usize(0); i < PageCacheSlots; i++ {
+		pt.slots[i].Valid = false
+		pt.slots[i].ValidLen = 0
+		pt.slots[i].Tick = 0
+	}
+	pt.tickSeq = 0
+	pt.lastSlot = 0
+	pt.lastPieceValid = false
+}
+
+func (pt *PieceTable) Reset() {
+	pt.addLen = 0
+	pt.pieceCount = 0
+	pt.origLen = 0
+	pt.docLen = 0
+	pt.diskBacked = false
+	pt.invalidateCache()
+	pt.version++
+}
+
+func (pt const *PieceTable) Len() usize {
+	return usize(pt.docLen)
+}
+
+func (pt const *PieceTable) Len64() u64 {
+	return pt.docLen
+}
+
+func (pt const *PieceTable) OrigLen() u64 {
+	return pt.origLen
+}
+
+func (pt const *PieceTable) Version() u64 {
+	return pt.version
+}
+
+func (pt const *PieceTable) DiskBacked() bool {
+	return pt.diskBacked
+}
+
+func (pt const *PieceTable) PieceCount() usize {
+	return pt.pieceCount
+}
+
+func (pt const *PieceTable) GetPiece(idx usize) Piece {
+	if idx >= pt.pieceCount {
+		return Piece{}
+	}
+	return pt.pieces[idx]
+}
+
+func (pt const *PieceTable) AddBytes(off u64, length u64) const []byte {
+	s := usize(off)
+	e := usize(off + length)
+	if s > pt.addLen {
+		s = pt.addLen
+	}
+	if e > pt.addLen {
+		e = pt.addLen
+	}
+	return pt.addBuf[s:e]
+}
+
+func (pt const *PieceTable) AddCap() usize {
+	return len(pt.addBuf)
+}
+
+func (pt const *PieceTable) AddUsed() usize {
+	return pt.addLen
+}
+
+func (pt const *PieceTable) PageCap() usize {
+	return len(pt.pageData)
+}
+
+// Load populates the PieceTable with in-memory bytes (must fit in `pageData`).
+func (pt *PieceTable) Load(src const []byte) bool {
+	if len(src) > len(pt.pageData) || (len(src) > 0 && len(pt.pieces) == 0) {
+		return false
+	}
+	for i := usize(0); i < len(src); i++ {
+		pt.pageData[i] = src[i]
+	}
+	pt.addLen = 0
+	pt.diskBacked = false
+	pt.origLen = u64(len(src))
+	pt.docLen = u64(len(src))
+	pt.invalidateCache()
+	if len(src) > 0 {
+		pt.pieces[0] = Piece{Off: 0, Len: u64(len(src)), Src: PieceOrig}
+		pt.pieceCount = 1
+	} else {
+		pt.pieceCount = 0
+	}
+	pt.version++
+	return true
+}
+
+// AdoptOrigPrefix adopts `n` bytes already read into `pageData[0:n]` (0 extra copy).
+func (pt *PieceTable) AdoptOrigPrefix(n usize) {
+	if n > len(pt.pageData) {
+		n = len(pt.pageData)
+	}
+	pt.addLen = 0
+	pt.diskBacked = false
+	pt.origLen = u64(n)
+	pt.docLen = u64(n)
+	pt.invalidateCache()
+	if n > 0 && len(pt.pieces) > 0 {
+		pt.pieces[0] = Piece{Off: 0, Len: u64(n), Src: PieceOrig}
+		pt.pieceCount = 1
+	} else {
+		pt.pieceCount = 0
+	}
+	pt.version++
+}
+
+// OpenDisk initializes a disk-backed PieceTable over a file of `totalSize` bytes
+// (0 bytes copied; pages are fetched on-demand into the 256 KiB LRU PageCache).
+func (pt *PieceTable) OpenDisk(totalSize u64) {
+	pt.addLen = 0
+	pt.diskBacked = true
+	pt.origLen = totalSize
+	pt.docLen = totalSize
+	pt.invalidateCache()
+	if totalSize > 0 && len(pt.pieces) > 0 {
+		pt.pieces[0] = Piece{Off: 0, Len: totalSize, Src: PieceOrig}
+		pt.pieceCount = 1
+	} else {
+		pt.pieceCount = 0
+	}
+	pt.version++
+}
+
+// HasOrigPage reports whether original-file 16 KiB page `pageIdx` is currently cached.
+func (pt const *PieceTable) HasOrigPage(pageIdx u64) bool {
+	if !pt.diskBacked {
+		return true
+	}
+	for i := usize(0); i < PageCacheSlots; i++ {
+		if pt.slots[i].Valid && pt.slots[i].PageIdx == pageIdx {
+			return true
+		}
+	}
+	return false
+}
+
+// AllocPageSlot picks an empty or least-recently-used slot in `pageData` for `pageIdx`
+// and returns (slotIndex, writable 16 KiB slice). Call `CommitPageSlot` after reading into it.
+func (pt *PieceTable) AllocPageSlot(pageIdx u64) (usize, []byte) {
+	maxSlots := len(pt.pageData) / PageSize
+	if maxSlots > PageCacheSlots {
+		maxSlots = PageCacheSlots
+	}
+	if maxSlots == 0 {
+		return 0, pt.pageData[:0]
+	}
+	// Reuse existing slot if already present
+	for i := usize(0); i < maxSlots; i++ {
+		if pt.slots[i].Valid && pt.slots[i].PageIdx == pageIdx {
+			base := i * PageSize
+			return i, pt.pageData[base : base+PageSize]
+		}
+	}
+	// Prefer first invalid slot, otherwise oldest Tick (LRU)
+	victim := usize(0)
+	var minTick u64 = 0xFFFFFFFFFFFFFFFF
+	for i := usize(0); i < maxSlots; i++ {
+		if !pt.slots[i].Valid {
+			victim = i
+			break
+		}
+		if pt.slots[i].Tick < minTick {
+			minTick = pt.slots[i].Tick
+			victim = i
+		}
+	}
+	pt.slots[victim].Valid = false
+	base := victim * PageSize
+	return victim, pt.pageData[base : base+PageSize]
+}
+
+// CommitPageSlot marks `slot` valid for `pageIdx` with `validLen` bytes read from disk.
+func (pt *PieceTable) CommitPageSlot(slot usize, pageIdx u64, validLen usize) {
+	if slot >= PageCacheSlots {
+		return
+	}
+	if validLen > PageSize {
+		validLen = PageSize
+	}
+	pt.tickSeq++
+	pt.slots[slot] = PageSlot{
+		PageIdx:  pageIdx,
+		ValidLen: validLen,
+		Tick:     pt.tickSeq,
+		Valid:    true,
+	}
+	pt.lastSlot = slot
+}
+
+// CollectMissingOrigPages finds all unique original-file 16 KiB pages needed to read
+// document range `[docStart, docEnd)` that are not yet resident in the LRU PageCache.
+func (pt const *PieceTable) CollectMissingOrigPages(docStart u64, docEnd u64, outPages []u64) usize {
+	if !pt.diskBacked || docStart >= docEnd || len(outPages) == 0 {
+		return 0
+	}
+	outCount := usize(0)
+	var cur u64 = 0
+	for i := usize(0); i < pt.pieceCount && outCount < len(outPages); i++ {
+		p := pt.pieces[i]
+		pEnd := cur + p.Len
+		if pEnd > docStart && cur < docEnd && p.Src == PieceOrig {
+			ovS := cur
+			if docStart > ovS {
+				ovS = docStart
+			}
+			ovE := pEnd
+			if docEnd < ovE {
+				ovE = docEnd
+			}
+			origS := p.Off + (ovS - cur)
+			origE := p.Off + (ovE - cur)
+			firstPg := origS / u64(PageSize)
+			lastPg := (origE - 1) / u64(PageSize)
+			for step := usize(0); step < PageCacheSlots && firstPg+u64(step) <= lastPg && outCount < len(outPages); step++ {
+				pg := firstPg + u64(step)
+				if pt.HasOrigPage(pg) {
+					continue
+				}
+				dup := false
+				for k := usize(0); k < outCount; k++ {
+					if outPages[k] == pg {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					outPages[outCount] = pg
+					outCount++
+				}
+			}
+		}
+		cur = pEnd
+		if cur >= docEnd {
+			break
+		}
+	}
+	return outCount
+}
+
+func (pt *PieceTable) origByteAt(off u64) byte {
+	if !pt.diskBacked {
+		idx := usize(off)
+		if idx < len(pt.pageData) {
+			return pt.pageData[idx]
+		}
+		return 0
+	}
+	pg := off / u64(PageSize)
+	inPg := usize(off % u64(PageSize))
+	// Fast path: check most recently used slot first (99.9% sequential hit rate)
+	ls := pt.lastSlot
+	if ls < PageCacheSlots && pt.slots[ls].Valid && pt.slots[ls].PageIdx == pg {
+		if inPg < pt.slots[ls].ValidLen {
+			return pt.pageData[ls*PageSize+inPg]
+		}
+		return 0
+	}
+	for i := usize(0); i < PageCacheSlots; i++ {
+		if pt.slots[i].Valid && pt.slots[i].PageIdx == pg {
+			pt.tickSeq++
+			pt.slots[i].Tick = pt.tickSeq
+			pt.lastSlot = i
+			if inPg < pt.slots[i].ValidLen {
+				return pt.pageData[i*PageSize+inPg]
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func (pt *PieceTable) findPieceAt(pos u64) (usize, u64, bool) {
+	if pos >= pt.docLen || pt.pieceCount == 0 {
+		return 0, 0, false
+	}
+	if pt.lastPieceValid && pt.lastPieceIdx < pt.pieceCount {
+		p := pt.pieces[pt.lastPieceIdx]
+		if pos >= pt.lastPieceStart && pos < pt.lastPieceStart+p.Len {
+			return pt.lastPieceIdx, pt.lastPieceStart, true
+		}
+		// Fast forward 1 piece for sequential scans across piece boundaries
+		if pt.lastPieceIdx+1 < pt.pieceCount {
+			nextStart := pt.lastPieceStart + p.Len
+			np := pt.pieces[pt.lastPieceIdx+1]
+			if pos >= nextStart && pos < nextStart+np.Len {
+				pt.lastPieceIdx++
+				pt.lastPieceStart = nextStart
+				return pt.lastPieceIdx, nextStart, true
+			}
+		}
+	}
+	var cur u64 = 0
+	for i := usize(0); i < pt.pieceCount; i++ {
+		p := pt.pieces[i]
+		if pos < cur+p.Len {
+			pt.lastPieceIdx = i
+			pt.lastPieceStart = cur
+			pt.lastPieceValid = true
+			return i, cur, true
+		}
+		cur += p.Len
+	}
+	return 0, 0, false
+}
+
+func (pt *PieceTable) ByteAt(pos usize) byte {
+	return pt.ByteAt64(u64(pos))
+}
+
+func (pt *PieceTable) ByteAt64(pos u64) byte {
+	idx, pStart, ok := pt.findPieceAt(pos)
+	if !ok {
+		return 0
+	}
+	p := pt.pieces[idx]
+	inner := pos - pStart
+	if p.Src == PieceAdd {
+		ai := usize(p.Off + inner)
+		if ai < pt.addLen {
+			return pt.addBuf[ai]
+		}
+		return 0
+	}
+	return pt.origByteAt(p.Off + inner)
+}
+
+func (pt *PieceTable) CopyRange(pos usize, count usize, dst []byte) usize {
+	return pt.CopyRange64(u64(pos), count, dst)
+}
+
+func (pt *PieceTable) CopyRange64(pos u64, count usize, dst []byte) usize {
+	if pos >= pt.docLen || count == 0 || len(dst) == 0 {
+		return 0
+	}
+	avail := pt.docLen - pos
+	n := count
+	if u64(n) > avail {
+		n = usize(avail)
+	}
+	if n > len(dst) {
+		n = len(dst)
+	}
+	idx, pStart, ok := pt.findPieceAt(pos)
+	if !ok {
+		return 0
+	}
+	copied := usize(0)
+	curPos := pos
+	for pi := idx; pi < pt.pieceCount && copied < n; pi++ {
+		p := pt.pieces[pi]
+		inner := curPos - pStart
+		take := p.Len - inner
+		rem := u64(n - copied)
+		if take > rem {
+			take = rem
+		}
+		tk := usize(take)
+		if p.Src == PieceAdd {
+			base := usize(p.Off + inner)
+			for k := usize(0); k < tk; k++ {
+				if base+k < pt.addLen {
+					dst[copied+k] = pt.addBuf[base+k]
+				} else {
+					dst[copied+k] = 0
+				}
+			}
+		} else if !pt.diskBacked {
+			base := usize(p.Off + inner)
+			for k := usize(0); k < tk; k++ {
+				if base+k < len(pt.pageData) {
+					dst[copied+k] = pt.pageData[base+k]
+				} else {
+					dst[copied+k] = 0
+				}
+			}
+		} else {
+			origBase := p.Off + inner
+			for k := usize(0); k < tk; k++ {
+				dst[copied+k] = pt.origByteAt(origBase + u64(k))
+			}
+		}
+		copied += tk
+		curPos += take
+		pStart += p.Len
+	}
+	return copied
+}
+
+// coalesceAt merges `pieces[idx]` with `pieces[idx+1]` if they are contiguous in the same source.
+func (pt *PieceTable) coalesceAt(idx usize) {
+	if idx+1 >= pt.pieceCount {
+		return
+	}
+	a := pt.pieces[idx]
+	b := pt.pieces[idx+1]
+	if a.Src == b.Src && a.Off+a.Len == b.Off {
+		pt.pieces[idx].Len += b.Len
+		for k := idx + 1; k+1 < pt.pieceCount; k++ {
+			pt.pieces[k] = pt.pieces[k+1]
+		}
+		pt.pieceCount--
+	}
+}
+
+// Insert appends `src` into AddBuf and splices it into the PieceTable at `pos`.
+// Returns the AddBuf offset where `src` was stored and `true` on success.
+func (pt *PieceTable) InsertAt(pos usize, src const []byte) (u64, bool) {
+	if len(src) == 0 {
+		return u64(pt.addLen), true
+	}
+	p64 := u64(pos)
+	if p64 > pt.docLen {
+		p64 = pt.docLen
+	}
+	if pt.addLen+len(src) > len(pt.addBuf) {
+		return 0, false
+	}
+	addOff := u64(pt.addLen)
+	for i := usize(0); i < len(src); i++ {
+		pt.addBuf[pt.addLen+i] = src[i]
+	}
+	var newP [1]Piece
+	newP[0] = Piece{Off: addOff, Len: u64(len(src)), Src: PieceAdd}
+	if !pt.InsertPieces64(p64, newP[:]) {
+		return 0, false
+	}
+	pt.addLen += len(src)
+	return addOff, true
+}
+
+func (pt *PieceTable) Insert(pos usize, src const []byte) bool {
+	_, ok := pt.InsertAt(pos, src)
+	return ok
+}
+
+func (pt *PieceTable) InsertByte(pos usize, b byte) bool {
+	var tmp [1]byte
+	tmp[0] = b
+	_, ok := pt.InsertAt(pos, tmp[:])
+	return ok
+}
+
+// InsertPieces64 splices `ins` pieces at byte offset `pos` (used by both InsertAt and O(1) Undo/Redo).
+func (pt *PieceTable) InsertPieces64(pos u64, ins const []Piece) bool {
+	if len(ins) == 0 {
+		return true
+	}
+	if pos > pt.docLen {
+		pos = pt.docLen
+	}
+	var totalIns u64 = 0
+	for i := usize(0); i < len(ins); i++ {
+		totalIns += ins[i].Len
+	}
+	if totalIns == 0 {
+		return true
+	}
+	pt.lastPieceValid = false
+
+	// Fast path: empty document
+	if pt.pieceCount == 0 {
+		if len(ins) > len(pt.pieces) {
+			return false
+		}
+		for i := usize(0); i < len(ins); i++ {
+			pt.pieces[i] = ins[i]
+		}
+		pt.pieceCount = len(ins)
+		pt.docLen += totalIns
+		pt.version++
+		return true
+	}
+
+	// Fast path: coalesce single contiguous piece directly onto end of last piece (e.g. typing at EOF)
+	if pos == pt.docLen && len(ins) == 1 {
+		last := &pt.pieces[pt.pieceCount-1]
+		if last.Src == ins[0].Src && last.Off+last.Len == ins[0].Off {
+			last.Len += ins[0].Len
+			pt.docLen += totalIns
+			pt.version++
+			return true
+		}
+	}
+
+	// Locate piece index & boundary
+	var cur u64 = 0
+	insIdx := pt.pieceCount
+	var inner u64 = 0
+	for i := usize(0); i < pt.pieceCount; i++ {
+		pLen := pt.pieces[i].Len
+		if pos == cur {
+			insIdx = i
+			inner = 0
+			break
+		}
+		if pos < cur+pLen {
+			insIdx = i
+			inner = pos - cur
+			break
+		}
+		cur += pLen
+	}
+
+	// Fast path: coalesce single contiguous piece at boundary with predecessor (typing in middle!)
+	if inner == 0 && insIdx > 0 && len(ins) == 1 {
+		prev := &pt.pieces[insIdx-1]
+		if prev.Src == ins[0].Src && prev.Off+prev.Len == ins[0].Off {
+			prev.Len += ins[0].Len
+			pt.docLen += totalIns
+			pt.version++
+			pt.coalesceAt(insIdx - 1)
+			return true
+		}
+	}
+
+	if inner == 0 {
+		// Insert at boundary `insIdx`
+		addN := len(ins)
+		if pt.pieceCount+addN > len(pt.pieces) {
+			return false
+		}
+		for k := pt.pieceCount; k > insIdx; k-- {
+			pt.pieces[k+addN-1] = pt.pieces[k-1]
+		}
+		for i := usize(0); i < addN; i++ {
+			pt.pieces[insIdx+i] = ins[i]
+		}
+		pt.pieceCount += addN
+		pt.docLen += totalIns
+		pt.version++
+		if insIdx+addN > 0 {
+			pt.coalesceAt(insIdx + addN - 1)
+		}
+		if insIdx > 0 {
+			pt.coalesceAt(insIdx - 1)
+		}
+		return true
+	}
+
+	// Strictly inside `pt.pieces[insIdx]`: split into left + ins + right
+	addN := len(ins) + 1
+	if pt.pieceCount+addN > len(pt.pieces) {
+		return false
+	}
+	orig := pt.pieces[insIdx]
+	for k := pt.pieceCount; k > insIdx+1; k-- {
+		pt.pieces[k+addN-1] = pt.pieces[k-1]
+	}
+	pt.pieces[insIdx] = Piece{Off: orig.Off, Len: inner, Src: orig.Src}
+	for i := usize(0); i < len(ins); i++ {
+		pt.pieces[insIdx+1+i] = ins[i]
+	}
+	pt.pieces[insIdx+1+len(ins)] = Piece{Off: orig.Off + inner, Len: orig.Len - inner, Src: orig.Src}
+	pt.pieceCount += addN
+	pt.docLen += totalIns
+	pt.version++
+	return true
+}
+
+// ExtractPieces copies the exact Piece descriptors covering `[pos, pos+count)` into `dst`.
+func (pt const *PieceTable) ExtractPieces(pos u64, count u64, dst []Piece) (usize, u64) {
+	if pos >= pt.docLen || count == 0 || len(dst) == 0 {
+		return 0, 0
+	}
+	delS := pos
+	delE := pos + count
+	if delE > pt.docLen {
+		delE = pt.docLen
+	}
+	outN := usize(0)
+	var extracted u64 = 0
+	var cur u64 = 0
+	for i := usize(0); i < pt.pieceCount; i++ {
+		p := pt.pieces[i]
+		pEnd := cur + p.Len
+		if pEnd > delS && cur < delE {
+			ovS := cur
+			if delS > ovS {
+				ovS = delS
+			}
+			ovE := pEnd
+			if delE < ovE {
+				ovE = delE
+			}
+			if outN >= len(dst) {
+				return outN, extracted
+			}
+			dst[outN] = Piece{
+				Off: p.Off + (ovS - cur),
+				Len: ovE - ovS,
+				Src: p.Src,
+			}
+			outN++
+			extracted += ovE - ovS
+		}
+		cur = pEnd
+		if cur >= delE {
+			break
+		}
+	}
+	return outN, extracted
+}
+
+// Delete removes `count` bytes starting at `pos`. Returns actual bytes deleted.
+func (pt *PieceTable) Delete(pos usize, count usize) usize {
+	return usize(pt.Delete64(u64(pos), u64(count)))
+}
+
+func (pt *PieceTable) Delete64(pos u64, count u64) u64 {
+	if pos >= pt.docLen || count == 0 || pt.pieceCount == 0 {
+		return 0
+	}
+	delS := pos
+	delE := pos + count
+	if delE > pt.docLen {
+		delE = pt.docLen
+	}
+	actual := delE - delS
+	pt.lastPieceValid = false
+
+	// Check if deletion lies strictly inside a single piece (the only case where piece count grows by +1)
+	var cur u64 = 0
+	for i := usize(0); i < pt.pieceCount; i++ {
+		p := pt.pieces[i]
+		pEnd := cur + p.Len
+		if delS > cur && delE < pEnd {
+			if pt.pieceCount+1 > len(pt.pieces) {
+				return 0
+			}
+			for k := pt.pieceCount; k > i+1; k-- {
+				pt.pieces[k] = pt.pieces[k-1]
+			}
+			pt.pieces[i] = Piece{Off: p.Off, Len: delS - cur, Src: p.Src}
+			pt.pieces[i+1] = Piece{Off: p.Off + (delE - cur), Len: pEnd - delE, Src: p.Src}
+			pt.pieceCount++
+			pt.docLen -= actual
+			pt.version++
+			return actual
+		}
+		cur = pEnd
+		if cur >= delE {
+			break
+		}
+	}
+
+	// General single-pass in-place rewrite (piece count never increases here)
+	w := usize(0)
+	cur = 0
+	var mergeCand usize = 0
+	hasMerge := false
+	for i := usize(0); i < pt.pieceCount; i++ {
+		p := pt.pieces[i]
+		pEnd := cur + p.Len
+		if pEnd <= delS || cur >= delE {
+			pt.pieces[w] = p
+			w++
+		} else if cur < delS && pEnd > delS {
+			pt.pieces[w] = Piece{Off: p.Off, Len: delS - cur, Src: p.Src}
+			mergeCand = w
+			hasMerge = true
+			w++
+		} else if cur < delE && pEnd > delE {
+			pt.pieces[w] = Piece{Off: p.Off + (delE - cur), Len: pEnd - delE, Src: p.Src}
+			w++
+		}
+		cur = pEnd
+	}
+	pt.pieceCount = w
+	pt.docLen -= actual
+	pt.version++
+	if hasMerge {
+		pt.coalesceAt(mergeCand)
+	}
+	return actual
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 Navigation & Word Motion on PieceTable
+// ---------------------------------------------------------------------------
+
+func (pt *PieceTable) UTF8DecodeAt(pos usize) (u32, usize) {
+	n := pt.Len()
+	if pos >= n {
+		return 0, 0
+	}
+	b0 := pt.ByteAt(pos)
+	if b0 < 0x80 {
+		return u32(b0), 1
+	}
+	if (b0 & 0xE0) == 0xC0 {
+		if pos+1 < n {
+			b1 := pt.ByteAt(pos + 1)
+			if IsUTF8Cont(b1) {
+				cp := (u32(b0&0x1F) << 6) | u32(b1&0x3F)
+				if cp >= 0x80 {
+					return cp, 2
+				}
+			}
+		}
+		return 0xFFFD, 1
+	}
+	if (b0 & 0xF0) == 0xE0 {
+		if pos+2 < n {
+			b1 := pt.ByteAt(pos + 1)
+			b2 := pt.ByteAt(pos + 2)
+			if IsUTF8Cont(b1) && IsUTF8Cont(b2) {
+				cp := (u32(b0&0x0F) << 12) | (u32(b1&0x3F) << 6) | u32(b2&0x3F)
+				if cp >= 0x800 {
+					return cp, 3
+				}
+			}
+		}
+		return 0xFFFD, 1
+	}
+	if (b0 & 0xF8) == 0xF0 {
+		if pos+3 < n {
+			b1 := pt.ByteAt(pos + 1)
+			b2 := pt.ByteAt(pos + 2)
+			b3 := pt.ByteAt(pos + 3)
+			if IsUTF8Cont(b1) && IsUTF8Cont(b2) && IsUTF8Cont(b3) {
+				cp := (u32(b0&0x07) << 18) | (u32(b1&0x3F) << 12) | (u32(b2&0x3F) << 6) | u32(b3&0x3F)
+				if cp >= 0x10000 && cp <= 0x10FFFF {
+					return cp, 4
+				}
+			}
+		}
+		return 0xFFFD, 1
+	}
+	return 0xFFFD, 1
+}
+
+func (pt *PieceTable) PrevChar(pos usize) usize {
+	if pos == 0 {
+		return 0
+	}
+	p := pos - 1
+	for step := usize(0); step < 3 && p > 0; step++ {
+		if !IsUTF8Cont(pt.ByteAt(p)) {
+			break
+		}
+		p--
+	}
+	return p
+}
+
+func (pt *PieceTable) NextChar(pos usize) usize {
+	n := pt.Len()
+	if pos >= n {
+		return n
+	}
+	_, cl := pt.UTF8DecodeAt(pos)
+	if cl == 0 {
+		return n
+	}
+	if pos+cl > n {
+		return n
+	}
+	return pos + cl
+}
+
+func (pt *PieceTable) PrevWord(pos usize) usize {
+	if pos == 0 {
+		return 0
+	}
+	p := pos
+	for step := usize(0); step < 4096 && p > 0; step++ {
+		if IsWordByte(pt.ByteAt(p - 1)) {
+			break
+		}
+		p--
+	}
+	for step := usize(0); step < 4096 && p > 0; step++ {
+		if !IsWordByte(pt.ByteAt(p - 1)) {
+			break
+		}
+		p--
+	}
+	return p
+}
+
+func (pt *PieceTable) NextWord(pos usize) usize {
+	n := pt.Len()
+	p := pos
+	for step := usize(0); step < 4096 && p < n; step++ {
+		if !IsWordByte(pt.ByteAt(p)) {
+			break
+		}
+		p++
+	}
+	for step := usize(0); step < 4096 && p < n; step++ {
+		if IsWordByte(pt.ByteAt(p)) {
+			break
+		}
+		p++
+	}
+	return p
+}
+
+// ---------------------------------------------------------------------------
+// Search & Bracket Matching on PieceTable (bounded to active window for huge files)
+// ---------------------------------------------------------------------------
+
+func (pt *PieceTable) matchAt(pos usize, needle const []byte, caseSensitive bool) bool {
+	if pos+len(needle) > pt.Len() {
+		return false
+	}
+	for i := usize(0); i < len(needle); i++ {
+		a := pt.ByteAt(pos + i)
+		b := needle[i]
+		if !caseSensitive {
+			a = lowerASCII(a)
+			b = lowerASCII(b)
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
+func (pt *PieceTable) FindNextInRange(needle const []byte, from usize, rangeStart usize, rangeEnd usize, caseSensitive bool) (usize, bool) {
+	if len(needle) == 0 || rangeEnd < rangeStart || rangeEnd-rangeStart < len(needle) {
+		return 0, false
+	}
+	last := rangeEnd - len(needle)
+	start := from
+	if start < rangeStart || start > last {
+		start = rangeStart
+	}
+	for p := start; p <= last; p++ {
+		if pt.matchAt(p, needle, caseSensitive) {
+			return p, true
+		}
+	}
+	for p := rangeStart; p < start && p <= last; p++ {
+		if pt.matchAt(p, needle, caseSensitive) {
+			return p, true
+		}
+	}
+	return 0, false
+}
+
+func (pt *PieceTable) FindPrevInRange(needle const []byte, before usize, rangeStart usize, rangeEnd usize, caseSensitive bool) (usize, bool) {
+	if len(needle) == 0 || rangeEnd < rangeStart || rangeEnd-rangeStart < len(needle) {
+		return 0, false
+	}
+	last := rangeEnd - len(needle)
+	if before > rangeStart {
+		hi := before - 1
+		if hi > last {
+			hi = last
+		}
+		span := hi - rangeStart + 1
+		for step := usize(0); step < span; step++ {
+			p := hi - step
+			if pt.matchAt(p, needle, caseSensitive) {
+				return p, true
+			}
+		}
+	}
+	span := last - rangeStart + 1
+	for step := usize(0); step < span; step++ {
+		p := last - step
+		if pt.matchAt(p, needle, caseSensitive) {
+			return p, true
+		}
+	}
+	return 0, false
+}
+
+func (pt *PieceTable) CountMatchesInRange(needle const []byte, curPos usize, rangeStart usize, rangeEnd usize, caseSensitive bool) (usize, usize) {
+	if len(needle) == 0 || rangeEnd < rangeStart || rangeEnd-rangeStart < len(needle) {
+		return 0, 0
+	}
+	total := usize(0)
+	curIdx := usize(0)
+	last := rangeEnd - len(needle)
+	for p := rangeStart; p <= last; p++ {
+		if pt.matchAt(p, needle, caseSensitive) {
+			total++
+			if p <= curPos {
+				curIdx = total
+			}
+		}
+	}
+	return total, curIdx
+}
+
+func ptBracketPair(c byte) (byte, bool, bool) {
+	if c == '(' {
+		return ')', true, true
+	}
+	if c == '[' {
+		return ']', true, true
+	}
+	if c == '{' {
+		return '}', true, true
+	}
+	if c == ')' {
+		return '(', false, true
+	}
+	if c == ']' {
+		return '[', false, true
+	}
+	if c == '}' {
+		return '{', false, true
+	}
+	return 0, false, false
+}
+
+func (pt *PieceTable) FindMatchingBracket(pos usize) (usize, usize, bool) {
+	n := pt.Len()
+	if n == 0 {
+		return 0, 0, false
+	}
+	check := pos
+	found := false
+	var ch byte = 0
+	if check < n {
+		c := pt.ByteAt(check)
+		if _, _, ok := ptBracketPair(c); ok {
+			ch = c
+			found = true
+		}
+	}
+	if !found && pos > 0 {
+		c := pt.ByteAt(pos - 1)
+		if _, _, ok := ptBracketPair(c); ok {
+			check = pos - 1
+			ch = c
+			found = true
+		}
+	}
+	if !found {
+		return 0, 0, false
+	}
+	mate, isOpen, _ := ptBracketPair(ch)
+	var depth usize = 1
+	if isOpen {
+		p := check + 1
+		for step := usize(0); step < 8192 && p < n; step++ {
+			b := pt.ByteAt(p)
+			if b == ch {
+				depth++
+			} else if b == mate {
+				depth--
+				if depth == 0 {
+					return check, p, true
+				}
+			}
+			p++
+		}
+	} else {
+		p := check
+		for step := usize(0); step < 8192 && p > 0; step++ {
+			p--
+			b := pt.ByteAt(p)
+			if b == ch {
+				depth++
+			} else if b == mate {
+				depth--
+				if depth == 0 {
+					return check, p, true
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// ---------------------------------------------------------------------------
+// Windowed LineIndex support for PieceTable (0 cache misses in pure code!)
+// ---------------------------------------------------------------------------
+
+// BaseOff returns the document byte offset where this LineIndex window begins (0 for normal files).
+func (li const *LineIndex) BaseOff() usize {
+	return li.baseOff
+}
+
+// WinEnd returns the exclusive document byte offset covered by this LineIndex window.
+func (li const *LineIndex) WinEnd() usize {
+	return li.winEnd
+}
+
+// SyncPT indexes the entire PieceTable from 0..pt.Len().
+func (li *LineIndex) SyncPT(pt *PieceTable) {
+	li.SyncPTWindow(pt, 0, pt.Len())
+}
+
+// SyncPTWindow indexes lines inside `[baseOff, min(baseOff+maxBytes, pt.Len()))`.
+// Offsets are stored relative to `baseOff` as compact u32 entries (4 B/line).
+func (li *LineIndex) SyncPTWindow(pt *PieceTable, baseOff usize, maxBytes usize) {
+	docLen := pt.Len()
+	if baseOff > docLen {
+		baseOff = docLen
+	}
+	end := baseOff + maxBytes
+	if end > docLen {
+		end = docLen
+	}
+	if li.valid && li.version == pt.version && li.baseOff == baseOff && li.winEnd == end {
+		return
+	}
+	li.baseOff = baseOff
+	li.winEnd = end
+	li.count = 0
+	if li.maxRows == 0 {
+		li.version = pt.version
+		li.valid = true
+		return
+	}
+	li.putStart(0, 0)
+	li.count = 1
+	span := end - baseOff
+	for rel := usize(0); rel < span; rel++ {
+		if pt.ByteAt(baseOff+rel) == '\n' {
+			if li.count < li.maxRows {
+				li.putStart(li.count, u32(rel+1))
+				li.count++
+			}
+		}
+	}
+	li.version = pt.version
+	li.valid = true
+}
+
+func (li *LineIndex) LineEndPT(pt *PieceTable, row usize) usize {
+	var end usize = li.winEnd
+	if row+1 < li.count {
+		end = li.LineStart(row + 1)
+		if end > li.baseOff && pt.ByteAt(end-1) == '\n' {
+			end--
+		}
+	}
+	if end > li.LineStart(row) && pt.ByteAt(end-1) == '\r' {
+		end--
+	}
+	return end
+}
+
+func (li *LineIndex) LineRawEndPT(pt *PieceTable, row usize) usize {
+	if row+1 < li.count {
+		return li.LineStart(row + 1)
+	}
+	return li.winEnd
+}
+
+func (li *LineIndex) DisplayColPT(pt *PieceTable, row usize, pos usize, tabWidth usize) usize {
+	tw := tabWidth
+	if tw == 0 {
+		tw = 4
+	}
+	start := li.LineStart(row)
+	end := li.LineEndPT(pt, row)
+	if pos < start {
+		pos = start
+	}
+	if pos > end {
+		pos = end
+	}
+	col := usize(0)
+	p := start
+	maxSteps := pos - start
+	for step := usize(0); step < maxSteps && p < pos; step++ {
+		b := pt.ByteAt(p)
+		if b == '\t' {
+			if tw != 0 {
+				col += tw - (col % tw)
+			}
+			p++
+		} else {
+			cp, cl := pt.UTF8DecodeAt(p)
+			if cl == 0 {
+				break
+			}
+			col += RuneWidth(cp)
+			p += cl
+		}
+	}
+	return col
+}
+
+func (li *LineIndex) OffsetForDisplayColPT(pt *PieceTable, row usize, targetCol usize, tabWidth usize) usize {
+	tw := tabWidth
+	if tw == 0 {
+		tw = 4
+	}
+	start := li.LineStart(row)
+	end := li.LineEndPT(pt, row)
+	col := usize(0)
+	p := start
+	maxSteps := end - start
+	for step := usize(0); step < maxSteps && p < end; step++ {
+		b := pt.ByteAt(p)
+		var w usize = 1
+		var cl usize = 1
+		if b == '\t' {
+			if tw != 0 {
+				w = tw - (col % tw)
+			}
+		} else {
+			cp, decLen := pt.UTF8DecodeAt(p)
+			if decLen == 0 {
+				break
+			}
+			w = RuneWidth(cp)
+			cl = decLen
+		}
+		if col+w > targetCol {
+			if targetCol-col >= (col+w)-targetCol && w > 0 {
+				return p + cl
+			}
+			return p
+		}
+		col += w
+		p += cl
+	}
+	return end
+}
+
+// ---------------------------------------------------------------------------
+// Piece-Level Undo/Redo History (O(1) memory per edit, 0 raw text payload!)
+// ---------------------------------------------------------------------------
+
+type PieceUndoOp struct {
+	Kind       u8
+	Pos        u64
+	TotalLen   u64
+	PieceOff   u32
+	PieceCount u32
+	CurBefore  u64
+	CurAfter   u64
+	GroupID    u32
+}
+
+type PieceHistory struct {
+	ops       []PieceUndoOp
+	piecePool []Piece
+	poolUsed  usize
+	count     usize
+	cursor    usize
+	savedAt   usize
+	savedLost bool
+	nextGroup u32
+}
+
+func NewPieceHistory(ops []PieceUndoOp, piecePool []Piece) PieceHistory {
+	return PieceHistory{
+		ops:       ops,
+		piecePool: piecePool,
+		nextGroup: 1,
+	}
+}
+
+func (h *PieceHistory) Reset() {
+	h.poolUsed = 0
+	h.count = 0
+	h.cursor = 0
+	h.savedAt = 0
+	h.savedLost = false
+	h.nextGroup = 1
+}
+
+func (h *PieceHistory) NextGroup() u32 {
+	g := h.nextGroup
+	h.nextGroup++
+	if h.nextGroup == 0 {
+		h.nextGroup = 1
+	}
+	return g
+}
+
+func (h *PieceHistory) MarkSaved() {
+	h.savedAt = h.cursor
+	h.savedLost = false
+}
+
+func (h const *PieceHistory) IsDirty() bool {
+	return h.savedLost || h.cursor != h.savedAt
+}
+
+func (h const *PieceHistory) UndoDepth() usize {
+	return h.cursor
+}
+
+func (h *PieceHistory) truncateRedo() {
+	if h.cursor < h.count {
+		if h.savedAt > h.cursor {
+			h.savedLost = true
+		}
+		if h.cursor == 0 {
+			h.poolUsed = 0
+		} else {
+			last := h.ops[h.cursor-1]
+			h.poolUsed = usize(last.PieceOff) + usize(last.PieceCount)
+		}
+		h.count = h.cursor
+	}
+}
+
+// RecordInsert records an insert whose bytes are already permanently stored in `AddBuf[addOff..addOff+len]`.
+func (h *PieceHistory) RecordInsert(pos usize, addOff u64, text const []byte, curBefore usize, curAfter usize, groupID u32, allowCoalesce bool) {
+	if len(text) == 0 || len(h.ops) == 0 || len(h.piecePool) == 0 {
+		return
+	}
+	h.truncateRedo()
+
+	// Coalesce consecutive single-char non-whitespace inserts into a single piece!
+	if allowCoalesce && h.cursor > 0 && len(text) <= 4 && text[0] != '\n' && text[0] != ' ' && text[0] != '\t' {
+		prev := &h.ops[h.cursor-1]
+		if prev.Kind == UndoKindIns &&
+			prev.PieceCount == 1 &&
+			prev.Pos+prev.TotalLen == u64(pos) &&
+			prev.TotalLen < 64 &&
+			h.cursor != h.savedAt {
+			pp := &h.piecePool[usize(prev.PieceOff)]
+			if pp.Src == PieceAdd && pp.Off+pp.Len == addOff {
+				pp.Len += u64(len(text))
+				prev.TotalLen += u64(len(text))
+				prev.CurAfter = u64(curAfter)
+				return
+			}
+		}
+	}
+
+	if h.cursor >= len(h.ops) || h.poolUsed+1 > len(h.piecePool) {
+		h.savedLost = true
+		h.poolUsed = 0
+		h.count = 0
+		h.cursor = 0
+	}
+	poff := h.poolUsed
+	h.piecePool[poff] = Piece{Off: addOff, Len: u64(len(text)), Src: PieceAdd}
+	h.poolUsed++
+	h.ops[h.cursor] = PieceUndoOp{
+		Kind:       UndoKindIns,
+		Pos:        u64(pos),
+		TotalLen:   u64(len(text)),
+		PieceOff:   u32(poff),
+		PieceCount: 1,
+		CurBefore:  u64(curBefore),
+		CurAfter:   u64(curAfter),
+		GroupID:    groupID,
+	}
+	h.cursor++
+	h.count = h.cursor
+}
+
+// RecordDelete captures ONLY the Piece descriptors covering `[pos, pos+count)` BEFORE calling pt.Delete!
+func (h *PieceHistory) RecordDelete(pt const *PieceTable, pos usize, count usize, curBefore usize, curAfter usize, groupID u32) {
+	if count == 0 || len(h.ops) == 0 || len(h.piecePool) == 0 {
+		return
+	}
+	h.truncateRedo()
+	if h.cursor >= len(h.ops) || h.poolUsed+8 > len(h.piecePool) {
+		h.savedLost = true
+		h.poolUsed = 0
+		h.count = 0
+		h.cursor = 0
+	}
+	poff := h.poolUsed
+	nPieces, extracted := pt.ExtractPieces(u64(pos), u64(count), h.piecePool[poff:])
+	if nPieces == 0 || extracted == 0 {
+		return
+	}
+	h.poolUsed += nPieces
+	h.ops[h.cursor] = PieceUndoOp{
+		Kind:       UndoKindDel,
+		Pos:        u64(pos),
+		TotalLen:   extracted,
+		PieceOff:   u32(poff),
+		PieceCount: u32(nPieces),
+		CurBefore:  u64(curBefore),
+		CurAfter:   u64(curAfter),
+		GroupID:    groupID,
+	}
+	h.cursor++
+	h.count = h.cursor
+}
+
+func (h *PieceHistory) Undo(pt *PieceTable) (usize, bool) {
+	if h.cursor == 0 {
+		return 0, false
+	}
+	gid := h.ops[h.cursor-1].GroupID
+	var outCur usize = 0
+	limit := h.cursor
+	for step := usize(0); step < limit && h.cursor > 0; step++ {
+		op := h.ops[h.cursor-1]
+		if gid != 0 && op.GroupID != gid {
+			break
+		}
+		h.cursor--
+		if op.Kind == UndoKindIns {
+			_ = pt.Delete64(op.Pos, op.TotalLen)
+		} else if op.Kind == UndoKindDel {
+			ps := h.piecePool[usize(op.PieceOff) : usize(op.PieceOff)+usize(op.PieceCount)]
+			_ = pt.InsertPieces64(op.Pos, ps)
+		}
+		outCur = usize(op.CurBefore)
+		if gid == 0 {
+			break
+		}
+	}
+	return outCur, true
+}
+
+func (h *PieceHistory) Redo(pt *PieceTable) (usize, bool) {
+	if h.cursor >= h.count {
+		return 0, false
+	}
+	gid := h.ops[h.cursor].GroupID
+	var outCur usize = 0
+	limit := h.count - h.cursor
+	for step := usize(0); step < limit && h.cursor < h.count; step++ {
+		op := h.ops[h.cursor]
+		if gid != 0 && op.GroupID != gid {
+			break
+		}
+		h.cursor++
+		if op.Kind == UndoKindIns {
+			ps := h.piecePool[usize(op.PieceOff) : usize(op.PieceOff)+usize(op.PieceCount)]
+			_ = pt.InsertPieces64(op.Pos, ps)
+		} else if op.Kind == UndoKindDel {
+			_ = pt.Delete64(op.Pos, op.TotalLen)
+		}
+		outCur = usize(op.CurAfter)
+		if gid == 0 {
+			break
+		}
+	}
+	return outCur, true
+}

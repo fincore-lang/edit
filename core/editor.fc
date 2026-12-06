@@ -1,0 +1,2300 @@
+// Package core — 100% pure, Layer-2 Total headless Editor state machine
+// (zero syscalls, zero OS capabilities, zero Div, 100% unit-testable).
+package core pure
+
+import (
+	"std/datalog"
+	"std/fuzzy"
+	"std/strings"
+	"github.com/fincore-lang/edit/buffer"
+	"github.com/fincore-lang/edit/input"
+	"github.com/fincore-lang/edit/lsp"
+	"github.com/fincore-lang/edit/render"
+	"github.com/fincore-lang/edit/syntax"
+)
+
+const (
+	MaxFileNameLen   usize = 256
+	MaxPromptLen     usize = 256
+	MaxStatusLen     usize = 192
+	MaxJumpStack     usize = 32
+	// Active viewport window constants (derived from OS page size)
+	LargeWindowBytes u64 = u64(32 * TargetPageSize) // 128 KiB active viewport window
+	LargeWindowStep  u64 = u64(16 * TargetPageSize) // 64 KiB overlap step for seamless scrolling
+)
+
+// EditorStorage bundles all static editor buffers into a single stack-resident struct:
+//   - Zero dynamic allocation, zero mmap, zero VirtualAlloc, zero Globals
+//   - `[auto]byte` fields are statically sized at compile time by finc's Datalog
+//     Syscall-vs-RAM optimizer for the target CPU (generic or --cpu=native)!
+type EditorStorage struct {
+	PageData   [auto]byte
+	AddTail    [auto]byte
+	Nodes      [buffer.SumMaxNodes]buffer.SumNode
+	Versions   [buffer.SumMaxVersions]buffer.SumVersion
+	ClipOsc    [auto]byte
+	Lines      [auto]byte
+	FilesArena [MaxFileArenaBytes]byte
+	SymsArena  [MaxSymArenaBytes]byte
+	FrameBuf   [auto]byte
+	LspScratch [auto]byte
+	LspOut     [auto]byte
+}
+
+type JumpLoc struct {
+	Path    [MaxFileNameLen]byte
+	PathLen usize
+	Cursor  usize
+}
+
+type Editor struct {
+	Buf   buffer.SumTree
+	Lines buffer.LineIndex
+
+	ClipBuf []byte
+	ClipLen usize
+
+	ScreenRows usize
+	ScreenCols usize
+	ScrollRow  usize
+	ScrollCol  usize
+	TabWidth   usize
+
+	Cursor      usize
+	DesiredCol  usize
+	HasDesired  bool
+	HasAnchor   bool
+	Anchor      usize
+
+	Lang u8
+
+	FileName    [MaxFileNameLen]byte
+	FileNameLen usize
+
+	PromptMode  u8
+	PromptBuf   [MaxPromptLen]byte
+	PromptLen   usize
+	SearchSaved usize
+	SearchTotal usize
+	SearchIdx   usize
+
+	StatusBuf [MaxStatusLen]byte
+	StatusLen usize
+
+	InPaste      bool
+	PasteGroupID u32
+	QuitWarned   bool
+	WantQuit     bool
+	WantSave     bool
+	WantClipSync bool
+	NeedRedraw   bool
+
+	// Live FinCore LSP state
+	LspActive  bool
+	Diags      lsp.DiagList
+	HoverBuf   [lsp.MaxHoverLen]byte
+	HoverLen   usize
+	WantHover  bool
+	WantDef    bool
+	WantRefs   bool
+	HoverLine  usize
+	HoverCol   usize
+	DefLine    usize
+	DefCol     usize
+	RefsLine   usize
+	RefsCol    usize
+	Refs            lsp.RefList
+	RefsOpen        bool
+	RefsSel         usize
+	RefsOrigPath    [MaxFileNameLen]byte
+	RefsOrigPathLen usize
+	RefsOrigCursor  usize
+	RefsOrigScroll  usize
+	LspSyncVer      u64
+	IdleTicks       u32
+
+	// Cross-file F12 navigation & Jump-Back stack (Alt+Left / Ctrl+O)
+	JumpStack       [MaxJumpStack]JumpLoc
+	JumpDepth       usize
+	WantOpenFile    bool
+	WantLspSyncFile bool
+	OpenPathBuf     [MaxFileNameLen]byte
+	OpenPathLen     usize
+	OpenLine        usize
+	OpenCol         usize
+	OpenCursor      usize
+	OpenUseCursor   bool
+	OpenScrollRow   usize
+	OpenUseScroll   bool
+	OpenPreview     bool
+
+	// VS Code-style Command Palette (Ctrl+P): Commands / @ Project Symbols / # Files / : Line
+	PalOpen        bool
+	PalQuery       [MaxPalQueryLen]byte
+	PalQueryLen    usize
+	PalSel         usize
+	PalMatches     [MaxPalMatches]fuzzy.RankItem
+	PalMatchCount  usize
+	PalTotalMatch  usize
+	PalTotalAll    usize
+	PalOrigPath    [MaxFileNameLen]byte
+	PalOrigPathLen usize
+	PalOrigCursor  usize
+	PalOrigScroll  usize
+	PalPreviewed   bool
+	WantScanFiles  bool
+	WsSymbols      WorkspaceSymbols
+	Files          FileList
+
+	// Live Datalog Code Graph & Blast-Radius Metrics (std/datalog, 0 allocs)
+	Graph           CodeGraph
+	PalDLKind       u8
+	PalDLCapBit     u16
+	CurFnCacheRow   usize
+	CurFnCacheValid bool
+	CurFnInfo       [64]byte
+	CurFnInfoLen    usize
+	DeadLines       [MaxDeadLines]u32
+	DeadLineCount   usize
+
+	// Large-file windowed read-only mode (opens files of arbitrary size > 8 MiB with fixed RAM)
+	ReadOnly            bool
+	LargeMode           bool
+	FileTotalSize       u64
+	WindowOff           u64
+	WantLoadWindow      bool
+	WantWindowOff       u64
+	WantWindowCursorOff u64
+	WantLargeSearch     bool
+
+	// Active TrueColor palette (live Omarchy theme or Catppuccin Mocha fallback)
+	Theme render.Theme
+}
+
+func (ed *Editor) InitDefaults(rows usize, cols usize) {
+	ed.ClipLen = 0
+	ed.ScreenRows = rows
+	ed.ScreenCols = cols
+	ed.ScrollRow = 0
+	ed.ScrollCol = 0
+	ed.TabWidth = 4
+	ed.Cursor = 0
+	ed.DesiredCol = 0
+	ed.HasDesired = false
+	ed.HasAnchor = false
+	ed.Anchor = 0
+	ed.Lang = syntax.LangPlain
+	ed.FileNameLen = 0
+	ed.PromptMode = render.PromptNone
+	ed.PromptLen = 0
+	ed.StatusLen = 0
+	ed.InPaste = false
+	ed.QuitWarned = false
+	ed.WantQuit = false
+	ed.WantSave = false
+	ed.WantClipSync = false
+	ed.NeedRedraw = true
+	ed.LspActive = false
+	ed.Diags.Count = 0
+	ed.Diags.ErrCount = 0
+	ed.Diags.WrnCount = 0
+	ed.HoverLen = 0
+	ed.WantHover = false
+	ed.WantDef = false
+	ed.WantRefs = false
+	ed.Refs.Count = 0
+	ed.RefsOpen = false
+	ed.RefsSel = 0
+	ed.RefsOrigPathLen = 0
+	ed.RefsOrigCursor = 0
+	ed.RefsOrigScroll = 0
+	ed.LspSyncVer = 0
+	ed.IdleTicks = 0
+	ed.JumpDepth = 0
+	ed.WantOpenFile = false
+	ed.WantLspSyncFile = false
+	ed.OpenPathLen = 0
+	ed.OpenUseCursor = false
+	ed.OpenUseScroll = false
+	ed.OpenPreview = false
+	ed.PalOpen = false
+	ed.PalQueryLen = 0
+	ed.PalSel = 0
+	ed.PalMatchCount = 0
+	ed.PalTotalMatch = 0
+	ed.PalTotalAll = 0
+	ed.PalOrigPathLen = 0
+	ed.PalOrigCursor = 0
+	ed.PalOrigScroll = 0
+	ed.PalPreviewed = false
+	ed.WantScanFiles = false
+	ed.WsSymbols.Reset()
+	ed.Files.Reset()
+	ed.Graph.Reset()
+	ed.PalDLKind = DLQueryMenu
+	ed.PalDLCapBit = 0
+	ed.CurFnCacheRow = 0
+	ed.CurFnCacheValid = false
+	ed.CurFnInfoLen = 0
+	ed.DeadLineCount = 0
+	ed.ReadOnly = false
+	ed.LargeMode = false
+	ed.FileTotalSize = 0
+	ed.WindowOff = 0
+	ed.WantLoadWindow = false
+	ed.WantWindowOff = 0
+	ed.WantWindowCursorOff = 0
+	ed.WantLargeSearch = false
+	ed.Theme = render.DefaultTheme()
+	ed.syncLines()
+}
+
+func (ed *Editor) syncLines() {
+	if ed.LargeMode || ed.Buf.DiskBacked() {
+		ed.FileTotalSize = ed.Buf.Len64()
+		ed.Lines.SyncSTWindow(&ed.Buf, usize(ed.WindowOff), usize(LargeWindowBytes))
+	} else {
+		ed.Lines.SyncST(&ed.Buf)
+	}
+}
+
+func (ed *Editor) ensureCursorInWindow() {
+	if !ed.LargeMode {
+		return
+	}
+	cur := u64(ed.Cursor)
+	if cur < u64(ed.Lines.BaseOff()) || cur > u64(ed.Lines.WinEnd()) {
+		var winOff u64 = 0
+		if cur > LargeWindowBytes/4 {
+			winOff = cur - LargeWindowBytes/4
+		}
+		tot := ed.Buf.Len64()
+		if winOff+LargeWindowBytes > tot && tot > LargeWindowBytes {
+			winOff = tot - LargeWindowBytes
+		}
+		ed.WantWindowOff = winOff
+		ed.WantWindowCursorOff = cur
+		ed.WantLoadWindow = true
+	}
+}
+
+func (ed *Editor) SetFileName(name const []byte) {
+	n := len(name)
+	if n > MaxFileNameLen {
+		n = MaxFileNameLen
+	}
+	for i := usize(0); i < n; i++ {
+		ed.FileName[i] = name[i]
+	}
+	ed.FileNameLen = n
+	ed.Lang = syntax.DetectLang(ed.FileName[:ed.FileNameLen])
+}
+
+func (ed *Editor) SetStatus(msg const []byte) {
+	n := len(msg)
+	if n > MaxStatusLen {
+		n = MaxStatusLen
+	}
+	for i := usize(0); i < n; i++ {
+		ed.StatusBuf[i] = msg[i]
+	}
+	ed.StatusLen = n
+}
+
+func (ed *Editor) SetStatusStr(msg string) {
+	ed.SetStatus(const []byte(msg))
+}
+
+func (ed *Editor) ClearSelection() {
+	ed.HasAnchor = false
+}
+
+func (ed *Editor) SelectionRange() (usize, usize, bool) {
+	if !ed.HasAnchor || ed.Anchor == ed.Cursor {
+		return 0, 0, false
+	}
+	if ed.Anchor < ed.Cursor {
+		return ed.Anchor, ed.Cursor, true
+	}
+	return ed.Cursor, ed.Anchor, true
+}
+
+func (ed *Editor) beginOrKeepSelection(shift bool) {
+	if shift {
+		if !ed.HasAnchor {
+			ed.Anchor = ed.Cursor
+			ed.HasAnchor = true
+		}
+	} else {
+		ed.HasAnchor = false
+	}
+}
+
+func (ed *Editor) deleteSelection(groupID u32) bool {
+	s, e, ok := ed.SelectionRange()
+	if !ok {
+		return false
+	}
+	curBefore := ed.Cursor
+	_ = ed.Buf.Delete(s, e-s)
+	ed.Cursor = s
+	ed.Buf.CommitVersion(curBefore, s, groupID, false)
+	ed.HasAnchor = false
+	ed.HasDesired = false
+	return true
+}
+
+func (ed *Editor) JumpToLine(line1Based usize) {
+	ed.syncLines()
+	total := ed.Lines.LineCount()
+	var row usize = 0
+	if line1Based > 0 {
+		row = line1Based - 1
+	}
+	if row >= total {
+		row = total - 1
+	}
+	ed.Cursor = ed.Lines.LineStart(row)
+	ed.HasAnchor = false
+	ed.HasDesired = false
+	ed.CenterCursor()
+}
+
+// CenterCursor scrolls vertically so the cursor line sits in the middle of the
+// text viewport (clamped cleanly to file bounds), then ensures horizontal visibility.
+func (ed *Editor) CenterCursor() {
+	ed.syncLines()
+	if ed.ScreenRows >= 3 {
+		ed.centerCursorInRows(ed.ScreenRows - 2)
+	}
+	ed.EnsureVisible()
+}
+
+// CenterCursorAboveRefs centers the cursor line in the visible viewport region
+// strictly above the bottom-anchored References popup.
+func (ed *Editor) CenterCursorAboveRefs() {
+	ed.syncLines()
+	if ed.ScreenRows >= 3 {
+		textRows := ed.ScreenRows - 2
+		maxVis := usize(12)
+		if textRows > 4 && textRows-4 < maxVis {
+			maxVis = textRows - 4
+		}
+		if maxVis == 0 {
+			maxVis = 1
+		}
+		nVis := ed.Refs.Count
+		if nVis > maxVis {
+			nVis = maxVis
+		}
+		boxH := nVis + 2
+		visRows := textRows
+		if textRows > boxH+2 {
+			visRows = textRows - boxH
+		}
+		ed.centerCursorInRows(visRows)
+	}
+	ed.EnsureVisible()
+}
+
+func (ed *Editor) centerCursorInRows(visRows usize) {
+	if visRows == 0 {
+		return
+	}
+	total := ed.Lines.LineCount()
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	half := visRows / 2
+	if row > half {
+		ed.ScrollRow = row - half
+	} else {
+		ed.ScrollRow = 0
+	}
+	if total > visRows {
+		maxScroll := total - visRows
+		if ed.ScrollRow > maxScroll {
+			ed.ScrollRow = maxScroll
+		}
+	} else {
+		ed.ScrollRow = 0
+	}
+}
+
+func (ed *Editor) EnsureVisible() {
+	ed.syncLines()
+	if ed.ScreenRows < 3 || ed.ScreenCols < 10 {
+		return
+	}
+	textRows := ed.ScreenRows - 2
+	gutter := render.GutterWidth(ed.Lines.LineCount())
+	textCols := usize(1)
+	if ed.ScreenCols > gutter {
+		textCols = ed.ScreenCols - gutter
+	}
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	vcol := ed.Lines.DisplayColST(&ed.Buf, row, ed.Cursor, ed.TabWidth)
+
+	// Vertical scroll margin (keep 2 lines of context when possible)
+	margin := usize(2)
+	if textRows <= 5 {
+		margin = 0
+	}
+	if row < ed.ScrollRow+margin {
+		if row > margin {
+			ed.ScrollRow = row - margin
+		} else {
+			ed.ScrollRow = 0
+		}
+	}
+	if row+margin >= ed.ScrollRow+textRows {
+		ed.ScrollRow = row + margin + 1 - textRows
+	}
+	// Horizontal scroll
+	if vcol < ed.ScrollCol {
+		ed.ScrollCol = vcol
+	}
+	if vcol >= ed.ScrollCol+textCols {
+		ed.ScrollCol = vcol + 1 - textCols
+	}
+}
+
+func (ed const *Editor) curActiveFileIdx() u16 {
+	cur := ed.FileName[:ed.FileNameLen]
+	if len(cur) == 0 {
+		return CurBufFileIdx
+	}
+	for i := usize(0); i < ed.Files.Count; i++ {
+		fp := ed.Files.Get(i)
+		if EndsWithPath(cur, fp) && EndsWithPath(fp, cur) {
+			return u16(i)
+		}
+	}
+	return CurBufFileIdx
+}
+
+// RefreshDatalogMetrics updates cached dead-function declaration lines for the active file
+// and invalidates the enclosing-function status cache.
+func (ed *Editor) RefreshDatalogMetrics() {
+	ed.DeadLineCount = 0
+	ed.CurFnCacheValid = false
+	ed.CurFnInfoLen = 0
+	if !ed.Graph.Solved || ed.LargeMode {
+		return
+	}
+	fidx := ed.curActiveFileIdx()
+	ds := ed.Graph.Dead.Slice()
+	for i := usize(0); i < len(ds) && ed.DeadLineCount < MaxDeadLines; i++ {
+		si := usize(ed.Graph.SymIdx[usize(ds[i])])
+		if si < ed.WsSymbols.Count && ed.WsSymbols.FileIdx[si] == fidx {
+			ed.DeadLines[ed.DeadLineCount] = ed.WsSymbols.Line[si]
+			ed.DeadLineCount++
+		}
+	}
+}
+
+func (ed *Editor) updateCurFnInfo(row usize) {
+	if !ed.Graph.Solved || ed.LargeMode {
+		ed.CurFnInfoLen = 0
+		ed.CurFnCacheValid = false
+		return
+	}
+	if ed.CurFnCacheValid && ed.CurFnCacheRow == row {
+		return
+	}
+	ed.CurFnCacheRow = row
+	ed.CurFnCacheValid = true
+	ed.CurFnInfoLen = 0
+
+	fidx := ed.curActiveFileIdx()
+	fnID, ok := ed.Graph.EnclosingFn(&ed.WsSymbols, fidx, row)
+	if !ok {
+		return
+	}
+	var callers datalog.Unary[MaxGraphFns, u16]
+	var tests datalog.Unary[MaxGraphFns, u16]
+	nc, nt := ed.Graph.ComputeImpact(fnID, &callers, &tests)
+	isDead := ed.Graph.Dead.Has(fnID)
+	caps := ed.Graph.TransCaps[usize(fnID)]
+	var capBuf [40]byte
+	cn := FormatCaps(caps, capBuf[:])
+
+	if isDead {
+		if cn > 0 {
+			ed.CurFnInfoLen = formatTo(ed.CurFnInfo[:], "[dead] %s", capBuf[:cn])
+		} else {
+			ed.CurFnInfoLen = CopyClamp(ed.CurFnInfo[:], const []byte("[dead]"))
+		}
+	} else if nc > 0 && nt > 0 {
+		if cn > 0 {
+			ed.CurFnInfoLen = formatTo(ed.CurFnInfo[:], "<-%dc %dt %s", u64(nc), u64(nt), capBuf[:cn])
+		} else {
+			ed.CurFnInfoLen = formatTo(ed.CurFnInfo[:], "<-%dc %dt", u64(nc), u64(nt))
+		}
+	} else if nc > 0 {
+		if cn > 0 {
+			ed.CurFnInfoLen = formatTo(ed.CurFnInfo[:], "<-%dc %s", u64(nc), capBuf[:cn])
+		} else {
+			ed.CurFnInfoLen = formatTo(ed.CurFnInfo[:], "<-%dc", u64(nc))
+		}
+	} else if cn > 0 {
+		if ed.Graph.Entries.Has(fnID) {
+			ed.CurFnInfoLen = formatTo(ed.CurFnInfo[:], "[entry] %s", capBuf[:cn])
+		} else {
+			ed.CurFnInfoLen = CopyClamp(ed.CurFnInfo[:], capBuf[:cn])
+		}
+	} else if ed.Graph.Entries.Has(fnID) {
+		ed.CurFnInfoLen = CopyClamp(ed.CurFnInfo[:], const []byte("[entry]"))
+	}
+}
+
+func (ed *Editor) formatDatalogHover(row usize, dst []byte) usize {
+	if !ed.Graph.Solved || ed.LargeMode || len(dst) == 0 {
+		return 0
+	}
+	fidx := ed.curActiveFileIdx()
+	fnID, ok := ed.Graph.EnclosingFn(&ed.WsSymbols, fidx, row)
+	if !ok {
+		return 0
+	}
+	si := usize(ed.Graph.SymIdx[usize(fnID)])
+	nm := ed.WsSymbols.Name(si)
+	var callers datalog.Unary[MaxGraphFns, u16]
+	var tests datalog.Unary[MaxGraphFns, u16]
+	nc, nt := ed.Graph.ComputeImpact(fnID, &callers, &tests)
+	var callees datalog.Unary[MaxGraphFns, u16]
+	nd := ed.Graph.ComputeCallees(fnID, &callees)
+	isDead := ed.Graph.Dead.Has(fnID)
+	caps := ed.Graph.TransCaps[usize(fnID)]
+	var capBuf [48]byte
+	cn := FormatCaps(caps, capBuf[:])
+
+	pos := usize(0)
+	if isDead {
+		pos = formatTo(dst, "Datalog: %s [DEAD]  callers=0  callees=%d", nm, u64(nd))
+	} else {
+		pos = formatTo(dst, "Datalog: %s  impact: <-%d callers (%d tests)  callees=%d", nm, u64(nc), u64(nt), u64(nd))
+	}
+	if cn > 0 && pos+8 < len(dst) {
+		// Show transitive witness if any capability is inherited rather than direct
+		inherited := caps & (ed.Graph.DirectCaps[usize(fnID)] ^ u16(0xFFFF))
+		if inherited != 0 {
+			if wit, okW := ed.Graph.FindCapWitness(fnID, inherited); okW {
+				wnm := ed.WsSymbols.Name(usize(ed.Graph.SymIdx[usize(wit)]))
+				pos += formatTo(dst[pos:], "\nCaps: %s (via %s)", capBuf[:cn], wnm)
+				return pos
+			}
+		}
+		pos += formatTo(dst[pos:], "\nCaps: %s (direct)", capBuf[:cn])
+	}
+	return pos
+}
+
+func (ed *Editor) triggerHover() {
+	ed.syncLines()
+	r, c := ed.Lines.OffsetToRowCol(ed.Cursor)
+	if !ed.LspActive {
+		if ed.Graph.Solved {
+			n := ed.formatDatalogHover(r, ed.HoverBuf[:])
+			if n > 0 {
+				ed.HoverLen = n
+				return
+			}
+		}
+		ed.SetStatusStr("LSP inactive (open a .fc file with finc installed)")
+		return
+	}
+	ed.HoverLine = r
+	ed.HoverCol = c
+	ed.WantHover = true
+}
+
+func (ed *Editor) Render(outBuf []byte) usize {
+	ed.syncLines()
+	ed.EnsureVisible()
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	ed.updateCurFnInfo(row)
+	vcol := ed.Lines.DisplayColST(&ed.Buf, row, ed.Cursor, ed.TabWidth)
+	selS, selE, hasSel := ed.SelectionRange()
+	brA, brB, hasBr := ed.Buf.FindMatchingBracket(ed.Cursor)
+
+	var palView render.PaletteView
+	if ed.PalOpen {
+		ed.buildPaletteView(&palView)
+	}
+
+	vs := render.ViewState{
+		ScreenRows:   ed.ScreenRows,
+		ScreenCols:   ed.ScreenCols,
+		ScrollRow:    ed.ScrollRow,
+		ScrollCol:    ed.ScrollCol,
+		TabWidth:     ed.TabWidth,
+		CursorPos:    ed.Cursor,
+		CursorRow:    row,
+		CursorCol:    vcol,
+		HasSelection: hasSel,
+		SelStart:     selS,
+		SelEnd:       selE,
+		HasBracket:   hasBr,
+		BracketA:     brA,
+		BracketB:     brB,
+		Lang:          ed.Lang,
+		Dirty:         ed.Buf.IsDirty(),
+		ReadOnly:      ed.ReadOnly,
+		LargeMode:     ed.LargeMode,
+		FileTotalSize: ed.FileTotalSize,
+		WindowOff:     ed.WindowOff,
+		UndoDepth:     ed.Buf.UndoDepth(),
+		FileName:      ed.FileName[:ed.FileNameLen],
+		PromptMode:   ed.PromptMode,
+		PromptQuery:  ed.PromptBuf[:ed.PromptLen],
+		SearchTotal:  ed.SearchTotal,
+		SearchCurIdx: ed.SearchIdx,
+		CaseSens:     false,
+		StatusMsg:    ed.StatusBuf[:ed.StatusLen],
+		LspActive:    ed.LspActive,
+		HasDiags:     ed.Diags.Count > 0,
+		Diags:        &ed.Diags,
+		HoverText:    ed.HoverBuf[:ed.HoverLen],
+		RefsOpen:     ed.RefsOpen,
+		Refs:         &ed.Refs,
+		RefsSel:      ed.RefsSel,
+		PalOpen:      ed.PalOpen,
+		Palette:      &palView,
+		DeadLines:    ed.DeadLines[:ed.DeadLineCount],
+		FnInfo:       ed.CurFnInfo[:ed.CurFnInfoLen],
+		HasTheme:     true,
+		Theme:        &ed.Theme,
+	}
+	ed.NeedRedraw = false
+	return render.RenderFrame(&ed.Buf, &ed.Lines, &vs, outBuf)
+}
+
+// JumpDiagnostic moves cursor to the next (dir > 0) or previous (dir < 0) LSP diagnostic.
+func (ed *Editor) JumpDiagnostic(dir i32) {
+	if ed.Diags.Count == 0 {
+		ed.SetStatusStr("No diagnostics")
+		return
+	}
+	ed.syncLines()
+	curRow, curCol := ed.Lines.OffsetToRowCol(ed.Cursor)
+	best := usize(0)
+	found := false
+	if dir >= 0 {
+		for i := usize(0); i < ed.Diags.Count; i++ {
+			d := ed.Diags.Items[i]
+			if d.Line > curRow || (d.Line == curRow && d.StartCol > curCol) {
+				if !found || d.Line < ed.Diags.Items[best].Line || (d.Line == ed.Diags.Items[best].Line && d.StartCol < ed.Diags.Items[best].StartCol) {
+					best = i
+					found = true
+				}
+			}
+		}
+		if !found {
+			// Wrap around to earliest diagnostic
+			for i := usize(0); i < ed.Diags.Count; i++ {
+				d := ed.Diags.Items[i]
+				if !found || d.Line < ed.Diags.Items[best].Line || (d.Line == ed.Diags.Items[best].Line && d.StartCol < ed.Diags.Items[best].StartCol) {
+					best = i
+					found = true
+				}
+			}
+		}
+	} else {
+		for i := usize(0); i < ed.Diags.Count; i++ {
+			d := ed.Diags.Items[i]
+			if d.Line < curRow || (d.Line == curRow && d.StartCol < curCol) {
+				if !found || d.Line > ed.Diags.Items[best].Line || (d.Line == ed.Diags.Items[best].Line && d.StartCol > ed.Diags.Items[best].StartCol) {
+					best = i
+					found = true
+				}
+			}
+		}
+		if !found {
+			for i := usize(0); i < ed.Diags.Count; i++ {
+				d := ed.Diags.Items[i]
+				if !found || d.Line > ed.Diags.Items[best].Line || (d.Line == ed.Diags.Items[best].Line && d.StartCol > ed.Diags.Items[best].StartCol) {
+					best = i
+					found = true
+				}
+			}
+		}
+	}
+	if found {
+		d := ed.Diags.Items[best]
+		ls := ed.Lines.LineStart(d.Line)
+		le := ed.Lines.LineEndST(&ed.Buf, d.Line)
+		pos := ls + d.StartCol
+		if pos > le {
+			pos = le
+		}
+		ed.Cursor = pos
+		ed.HasAnchor = false
+		ed.HasDesired = false
+		ed.HoverLen = 0
+		ed.StatusLen = 0
+		ed.EnsureVisible()
+	}
+}
+
+func EndsWithPath(full const []byte, tail const []byte) bool {
+	t := strings.TrimPrefix(tail, const []byte("./"))
+	t = strings.TrimPrefix(t, const []byte(".\\"))
+	if len(t) == 0 || len(full) < len(t) {
+		return false
+	}
+	off := len(full) - len(t)
+	for i := usize(0); i < len(t); i++ {
+		a := full[off+i]
+		b := t[i]
+		if a == '\\' {
+			a = '/'
+		}
+		if b == '\\' {
+			b = '/'
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
+func (ed *Editor) pushJumpLocFrom(path const []byte, cursor usize) {
+	n := len(path)
+	if n == 0 {
+		return
+	}
+	if n > MaxFileNameLen {
+		n = MaxFileNameLen
+	}
+	if ed.JumpDepth >= MaxJumpStack {
+		for i := usize(1); i < MaxJumpStack; i++ {
+			ed.JumpStack[i-1] = ed.JumpStack[i]
+		}
+		ed.JumpDepth = MaxJumpStack - 1
+	}
+	jl := &ed.JumpStack[ed.JumpDepth]
+	for i := usize(0); i < n; i++ {
+		jl.Path[i] = path[i]
+	}
+	jl.PathLen = n
+	jl.Cursor = cursor
+	ed.JumpDepth++
+}
+
+func (ed *Editor) pushJumpLoc() {
+	ed.pushJumpLocFrom(ed.FileName[:ed.FileNameLen], ed.Cursor)
+}
+
+func (ed *Editor) JumpBack() {
+	if ed.JumpDepth == 0 {
+		ed.SetStatusStr("Jump stack empty")
+		return
+	}
+	top := ed.JumpStack[ed.JumpDepth-1]
+	if EndsWithPath(top.Path[:top.PathLen], ed.FileName[:ed.FileNameLen]) && EndsWithPath(ed.FileName[:ed.FileNameLen], top.Path[:top.PathLen]) {
+		ed.JumpDepth--
+		cur := top.Cursor
+		if cur > ed.Buf.Len() {
+			cur = ed.Buf.Len()
+		}
+		ed.Cursor = cur
+		ed.HasAnchor = false
+		ed.HasDesired = false
+		ed.HoverLen = 0
+		ed.CenterCursor()
+		ed.SetStatusStr("Jumped back")
+		return
+	}
+	if ed.Buf.IsDirty() {
+		ed.SetStatusStr("Save (Ctrl+S) first to jump back to previous file")
+		return
+	}
+	ed.JumpDepth--
+	n := top.PathLen
+	if n > MaxFileNameLen {
+		n = MaxFileNameLen
+	}
+	for i := usize(0); i < n; i++ {
+		ed.OpenPathBuf[i] = top.Path[i]
+	}
+	ed.OpenPathLen = n
+	ed.OpenCursor = top.Cursor
+	ed.OpenUseCursor = true
+	ed.OpenUseScroll = false
+	ed.OpenPreview = false
+	ed.WantOpenFile = true
+}
+
+func (ed *Editor) jumpToLocation(path const []byte, line0 usize, col0 usize) {
+	if EndsWithPath(path, ed.FileName[:ed.FileNameLen]) {
+		ed.pushJumpLoc()
+		ed.syncLines()
+		ls := ed.Lines.LineStart(line0)
+		le := ed.Lines.LineEndST(&ed.Buf, line0)
+		pos := ls + col0
+		if pos > le {
+			pos = le
+		}
+		ed.Cursor = pos
+		ed.HasAnchor = false
+		ed.HasDesired = false
+		ed.HoverLen = 0
+		ed.CenterCursor()
+		var sb [96]byte
+		sn := formatTo(sb[:], "Jumped to Ln %d, Col %d (Alt+Left back)", u64(line0+1), u64(col0+1))
+		ed.SetStatus(sb[:sn])
+	} else {
+		if ed.Buf.IsDirty() {
+			var sb [192]byte
+			sn := formatTo(sb[:], "Save (Ctrl+S) first to jump to %s:%d", path, u64(line0+1))
+			ed.SetStatus(sb[:sn])
+		} else {
+			ed.pushJumpLoc()
+			n := len(path)
+			if n > MaxFileNameLen {
+				n = MaxFileNameLen
+			}
+			for i := usize(0); i < n; i++ {
+				ed.OpenPathBuf[i] = path[i]
+			}
+			ed.OpenPathLen = n
+			ed.OpenLine = line0
+			ed.OpenCol = col0
+			ed.OpenUseCursor = false
+			ed.OpenUseScroll = false
+			ed.OpenPreview = false
+			ed.WantOpenFile = true
+		}
+	}
+	ed.NeedRedraw = true
+}
+
+func (ed *Editor) previewSelectedRef() {
+	if !ed.RefsOpen || ed.Refs.Count == 0 {
+		return
+	}
+	sel := ed.RefsSel
+	if sel >= ed.Refs.Count {
+		sel = ed.Refs.Count - 1
+		ed.RefsSel = sel
+	}
+	loc := ed.Refs.Items[sel]
+	path := loc.Path[:loc.PathLen]
+	if EndsWithPath(path, ed.FileName[:ed.FileNameLen]) {
+		ed.syncLines()
+		ls := ed.Lines.LineStart(loc.Line)
+		le := ed.Lines.LineEndST(&ed.Buf, loc.Line)
+		pos := ls + loc.Col
+		if pos > le {
+			pos = le
+		}
+		ed.Cursor = pos
+		ed.HasAnchor = false
+		ed.HasDesired = false
+		ed.HoverLen = 0
+		ed.CenterCursorAboveRefs()
+		var sb [128]byte
+		sn := formatTo(sb[:], "Ref %d/%d — Up/Down live preview, Enter jump, Esc cancel", u64(sel+1), u64(ed.Refs.Count))
+		ed.SetStatus(sb[:sn])
+	} else if ed.Buf.IsDirty() {
+		var sb [192]byte
+		sn := formatTo(sb[:], "Unsaved edits — save (Ctrl+S) to preview %s:%d", path, u64(loc.Line+1))
+		ed.SetStatus(sb[:sn])
+	} else {
+		n := len(path)
+		if n > MaxFileNameLen {
+			n = MaxFileNameLen
+		}
+		for i := usize(0); i < n; i++ {
+			ed.OpenPathBuf[i] = path[i]
+		}
+		ed.OpenPathLen = n
+		ed.OpenLine = loc.Line
+		ed.OpenCol = loc.Col
+		ed.OpenUseCursor = false
+		ed.OpenUseScroll = false
+		ed.OpenPreview = true
+		ed.WantOpenFile = true
+		var sb [128]byte
+		sn := formatTo(sb[:], "Ref %d/%d — Up/Down live preview, Enter jump, Esc cancel", u64(sel+1), u64(ed.Refs.Count))
+		ed.SetStatus(sb[:sn])
+	}
+	ed.NeedRedraw = true
+}
+
+func (ed *Editor) cancelRefsPicker() {
+	ed.RefsOpen = false
+	ed.StatusLen = 0
+	orig := ed.RefsOrigPath[:ed.RefsOrigPathLen]
+	cur := ed.FileName[:ed.FileNameLen]
+	sameOrig := ed.RefsOrigPathLen == 0 || (EndsWithPath(orig, cur) && EndsWithPath(cur, orig))
+	if sameOrig {
+		c := ed.RefsOrigCursor
+		if c > ed.Buf.Len() {
+			c = ed.Buf.Len()
+		}
+		ed.Cursor = c
+		ed.ScrollRow = ed.RefsOrigScroll
+		ed.HasAnchor = false
+		ed.HasDesired = false
+		ed.HoverLen = 0
+		ed.EnsureVisible()
+	} else {
+		n := ed.RefsOrigPathLen
+		if n > MaxFileNameLen {
+			n = MaxFileNameLen
+		}
+		for i := usize(0); i < n; i++ {
+			ed.OpenPathBuf[i] = ed.RefsOrigPath[i]
+		}
+		ed.OpenPathLen = n
+		ed.OpenCursor = ed.RefsOrigCursor
+		ed.OpenUseCursor = true
+		ed.OpenScrollRow = ed.RefsOrigScroll
+		ed.OpenUseScroll = true
+		ed.OpenPreview = true
+		ed.WantOpenFile = true
+	}
+	ed.NeedRedraw = true
+}
+
+func (ed *Editor) confirmRefsPicker() {
+	if ed.Refs.Count == 0 {
+		ed.RefsOpen = false
+		return
+	}
+	sel := ed.RefsSel
+	if sel >= ed.Refs.Count {
+		sel = ed.Refs.Count - 1
+	}
+	loc := ed.Refs.Items[sel]
+	path := loc.Path[:loc.PathLen]
+	orig := ed.RefsOrigPath[:ed.RefsOrigPathLen]
+	cur := ed.FileName[:ed.FileNameLen]
+	ed.RefsOpen = false
+
+	if EndsWithPath(path, cur) {
+		ed.pushJumpLocFrom(orig, ed.RefsOrigCursor)
+		ed.syncLines()
+		ls := ed.Lines.LineStart(loc.Line)
+		le := ed.Lines.LineEndST(&ed.Buf, loc.Line)
+		pos := ls + loc.Col
+		if pos > le {
+			pos = le
+		}
+		ed.Cursor = pos
+		ed.HasAnchor = false
+		ed.HasDesired = false
+		ed.HoverLen = 0
+		ed.CenterCursor()
+		if ed.RefsOrigPathLen > 0 && !(EndsWithPath(orig, cur) && EndsWithPath(cur, orig)) {
+			ed.WantLspSyncFile = true
+		}
+		var sb [96]byte
+		sn := formatTo(sb[:], "Jumped to Ln %d, Col %d (Alt+Left back)", u64(loc.Line+1), u64(loc.Col+1))
+		ed.SetStatus(sb[:sn])
+	} else if ed.Buf.IsDirty() {
+		var sb [192]byte
+		sn := formatTo(sb[:], "Save (Ctrl+S) first to jump to %s:%d", path, u64(loc.Line+1))
+		ed.SetStatus(sb[:sn])
+	} else {
+		ed.pushJumpLocFrom(orig, ed.RefsOrigCursor)
+		n := len(path)
+		if n > MaxFileNameLen {
+			n = MaxFileNameLen
+		}
+		for i := usize(0); i < n; i++ {
+			ed.OpenPathBuf[i] = path[i]
+		}
+		ed.OpenPathLen = n
+		ed.OpenLine = loc.Line
+		ed.OpenCol = loc.Col
+		ed.OpenUseCursor = false
+		ed.OpenUseScroll = false
+		ed.OpenPreview = false
+		ed.WantOpenFile = true
+	}
+	ed.NeedRedraw = true
+}
+
+// ApplyLspMsg updates diagnostics, hover popup, references picker, or cursor position from an LSP message.
+func (ed *Editor) ApplyLspMsg(msg *lsp.ParsedMsg) {
+	if msg.Kind == lsp.MsgDiagnostics {
+		ed.NeedRedraw = true
+		return
+	}
+	if msg.Kind == lsp.MsgHover {
+		if msg.HasVal && msg.HoverLen > 0 {
+			n := msg.HoverLen
+			if n > lsp.MaxHoverLen {
+				n = lsp.MaxHoverLen
+			}
+			for i := usize(0); i < n; i++ {
+				ed.HoverBuf[i] = msg.Hover[i]
+			}
+			if ed.Graph.Solved && n+2 < lsp.MaxHoverLen {
+				var dlBuf [192]byte
+				dn := ed.formatDatalogHover(ed.HoverLine, dlBuf[:])
+				if dn > 0 {
+					ed.HoverBuf[n] = '\n'
+					n++
+					rem := lsp.MaxHoverLen - n
+					if dn > rem {
+						dn = rem
+					}
+					for i := usize(0); i < dn; i++ {
+						ed.HoverBuf[n+i] = dlBuf[i]
+					}
+					n += dn
+				}
+			}
+			ed.HoverLen = n
+		} else if ed.Graph.Solved {
+			dn := ed.formatDatalogHover(ed.HoverLine, ed.HoverBuf[:])
+			if dn > 0 {
+				ed.HoverLen = dn
+			} else {
+				ed.HoverLen = 0
+				ed.SetStatusStr("No hover info at cursor")
+			}
+		} else {
+			ed.HoverLen = 0
+			ed.SetStatusStr("No hover info at cursor")
+		}
+		ed.NeedRedraw = true
+		return
+	}
+	if msg.Kind == lsp.MsgDefinition {
+		if !msg.HasVal {
+			ed.SetStatusStr("No definition found")
+			ed.NeedRedraw = true
+			return
+		}
+		ed.jumpToLocation(msg.DefPath[:msg.DefPathLen], msg.DefLine, msg.DefCol)
+		return
+	}
+	if msg.Kind == lsp.MsgReferences {
+		if !msg.HasVal || ed.Refs.Count == 0 {
+			ed.RefsOpen = false
+			ed.SetStatusStr("No references found")
+			ed.NeedRedraw = true
+			return
+		}
+		// Save original file/cursor/scroll so Esc restores cleanly and Enter pushes it to JumpStack
+		for i := usize(0); i < ed.FileNameLen; i++ {
+			ed.RefsOrigPath[i] = ed.FileName[i]
+		}
+		ed.RefsOrigPathLen = ed.FileNameLen
+		ed.RefsOrigCursor = ed.Cursor
+		ed.RefsOrigScroll = ed.ScrollRow
+
+		ed.HoverLen = 0
+		ed.RefsOpen = true
+		// Pre-select the first reference on a different line/file from cursor (skip declaration)
+		ed.syncLines()
+		curRow, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+		ed.RefsSel = 0
+		for i := usize(0); i < ed.Refs.Count; i++ {
+			loc := ed.Refs.Items[i]
+			sameFile := EndsWithPath(loc.Path[:loc.PathLen], ed.FileName[:ed.FileNameLen])
+			if !sameFile || loc.Line != curRow {
+				ed.RefsSel = i
+				break
+			}
+		}
+		ed.previewSelectedRef()
+		return
+	}
+	if msg.Kind == lsp.MsgSymbols {
+		if ed.PalOpen {
+			ed.RefreshPalette()
+		}
+		ed.NeedRedraw = true
+	}
+}
+
+func (ed *Editor) copyToClipboard(start usize, count usize) {
+	if count == 0 {
+		return
+	}
+	// Always pin O(1) zero-copy immutable SumTree snapshot (handles multi-GB selections in < 1 us!)
+	ed.Buf.CopySnapshot(u64(start), u64(count))
+	// Sync to OS terminal clipboard (OSC 52) when selection fits in small ClipBuf (<= 64 KiB)
+	if len(ed.ClipBuf) > 0 && count <= len(ed.ClipBuf) {
+		ed.ClipLen = ed.Buf.CopyRange(start, count, ed.ClipBuf[:count])
+		ed.WantClipSync = true
+	} else {
+		ed.ClipLen = 0
+	}
+}
+
+func (ed *Editor) pasteFromClipboard() {
+	gid := ed.Buf.NextGroup()
+	_ = ed.deleteSelection(gid)
+	curBefore := ed.Cursor
+	if ed.Buf.Clip.Valid && ed.Buf.Clip.Len > 0 {
+		if nPasted, ok := ed.Buf.PasteSnapshot(u64(ed.Cursor)); ok {
+			ed.Cursor += usize(nPasted)
+			ed.Buf.CommitVersion(curBefore, ed.Cursor, gid, false)
+			ed.SetStatusStr("Pasted")
+		} else {
+			ed.SetStatusStr("Paste failed")
+		}
+		ed.HasDesired = false
+		ed.ensureCursorInWindow()
+		ed.EnsureVisible()
+		return
+	}
+	if ed.ClipLen > 0 {
+		if ed.Buf.Insert(ed.Cursor, ed.ClipBuf[:ed.ClipLen]) {
+			ed.Cursor += ed.ClipLen
+			ed.Buf.CommitVersion(curBefore, ed.Cursor, gid, false)
+			ed.SetStatusStr("Pasted")
+		} else {
+			ed.SetStatusStr("Flushing edit log...")
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+	}
+}
+
+func (ed *Editor) insertNewlineAutoIndent() {
+	ed.syncLines()
+	gid := ed.Buf.NextGroup()
+	_ = ed.deleteSelection(gid)
+	ed.syncLines()
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	ls := ed.Lines.LineStart(row)
+
+	// Capture leading indentation of current line (up to cursor)
+	var ind [136]byte
+	ind[0] = '\n'
+	n := usize(1)
+	p := ls
+	for step := usize(0); step < 128 && p < ed.Cursor; step++ {
+		b := ed.Buf.ByteAt(p)
+		if b != ' ' && b != '\t' {
+			break
+		}
+		ind[n] = b
+		n++
+		p++
+	}
+	// Extra indent level after '{' or ':' (FinCore / C / Go / Rust / Python)
+	if ed.Cursor > ls {
+		prev := ed.Buf.ByteAt(ed.Cursor - 1)
+		if prev == '{' || prev == ':' {
+			if n > 1 && ind[1] == '\t' {
+				ind[n] = '\t'
+				n++
+			} else if n+4 <= len(ind) {
+				ind[n] = ' '
+				ind[n+1] = ' '
+				ind[n+2] = ' '
+				ind[n+3] = ' '
+				n += 4
+			}
+		}
+	}
+	curBefore := ed.Cursor
+	if ed.Buf.Insert(ed.Cursor, ind[:n]) {
+		ed.Cursor += n
+		ed.Buf.CommitVersion(curBefore, ed.Cursor, gid, false)
+	}
+	ed.HasDesired = false
+}
+
+func (ed *Editor) duplicateLine() {
+	ed.syncLines()
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	ls := ed.Lines.LineStart(row)
+	le := ed.Lines.LineEndST(&ed.Buf, row)
+	ll := le - ls
+	if ll > 2047 {
+		ll = 2047
+	}
+	var tmp [2048]byte
+	tmp[0] = '\n'
+	copied := ed.Buf.CopyRange(ls, ll, tmp[1:1+ll])
+	gid := ed.Buf.NextGroup()
+	curBefore := ed.Cursor
+	if ed.Buf.Insert(le, tmp[:1+copied]) {
+		ed.Cursor = le + 1 + (ed.Cursor - ls)
+		if ed.Cursor > ed.Buf.Len() {
+			ed.Cursor = ed.Buf.Len()
+		}
+		ed.Buf.CommitVersion(curBefore, ed.Cursor, gid, false)
+	}
+	ed.HasAnchor = false
+	ed.HasDesired = false
+}
+
+func (ed *Editor) deleteCurrentLine() {
+	ed.syncLines()
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	ls := ed.Lines.LineStart(row)
+	rawEnd := ed.Lines.LineRawEndST(&ed.Buf, row)
+	if rawEnd == ls && ls > 0 {
+		ls-- // remove preceding newline on empty last line
+	}
+	if rawEnd <= ls {
+		return
+	}
+	ed.copyToClipboard(ls, rawEnd-ls)
+	gid := ed.Buf.NextGroup()
+	curBefore := ed.Cursor
+	_ = ed.Buf.Delete(ls, rawEnd-ls)
+	ed.Cursor = ls
+	if ed.Cursor > ed.Buf.Len() {
+		ed.Cursor = ed.Buf.Len()
+	}
+	ed.Buf.CommitVersion(curBefore, ed.Cursor, gid, false)
+	ed.HasAnchor = false
+	ed.HasDesired = false
+}
+
+func (ed *Editor) moveLine(dir i32) {
+	ed.syncLines()
+	total := ed.Lines.LineCount()
+	row, colOff := ed.Lines.OffsetToRowCol(ed.Cursor)
+	if dir < 0 && row == 0 {
+		return
+	}
+	if dir > 0 && row+1 >= total {
+		return
+	}
+	var r1 usize = row
+	var r2 usize = row
+	if dir < 0 {
+		r1 = row - 1
+		r2 = row
+	} else {
+		r1 = row
+		r2 = row + 1
+	}
+	s1 := ed.Lines.LineStart(r1)
+	e1 := ed.Lines.LineEndST(&ed.Buf, r1)
+	s2 := ed.Lines.LineStart(r2)
+	e2 := ed.Lines.LineEndST(&ed.Buf, r2)
+	l1 := e1 - s1
+	l2 := e2 - s2
+	if l1+l2+1 > 4096 {
+		return
+	}
+	var swapped [4096]byte
+	_ = ed.Buf.CopyRange(s2, l2, swapped[:l2])
+	swapped[l2] = '\n'
+	_ = ed.Buf.CopyRange(s1, l1, swapped[l2+1:l2+1+l1])
+
+	span := e2 - s1
+	gid := ed.Buf.NextGroup()
+	var newCur usize = s1 + colOff
+	if dir > 0 {
+		newCur = s1 + l2 + 1 + colOff
+	}
+	curBefore := ed.Cursor
+	_ = ed.Buf.Delete(s1, span)
+	if ed.Buf.Insert(s1, swapped[:l1+l2+1]) {
+		ed.Buf.CommitVersion(curBefore, newCur, gid, false)
+	}
+	ed.Cursor = newCur
+	ed.HasAnchor = false
+	ed.HasDesired = false
+}
+
+func (ed *Editor) updateLiveSearch(fromPos usize, backward bool) {
+	q := ed.PromptBuf[:ed.PromptLen]
+	if len(q) == 0 {
+		ed.SearchTotal = 0
+		ed.SearchIdx = 0
+		return
+	}
+	ed.syncLines()
+	rStart := ed.Lines.BaseOff()
+	rEnd := ed.Lines.WinEnd()
+	var pos usize = 0
+	var ok bool = false
+	if backward {
+		pos, ok = ed.Buf.FindPrevInRange(q, fromPos, rStart, rEnd, false)
+	} else {
+		pos, ok = ed.Buf.FindNextInRange(q, fromPos, rStart, rEnd, false)
+	}
+	if ok {
+		ed.Cursor = pos
+		ed.HasAnchor = false
+		ed.EnsureVisible()
+	}
+	if ed.LargeMode {
+		if ok {
+			ed.SearchTotal = 1
+			ed.SearchIdx = 1
+		} else {
+			ed.SearchTotal = 0
+			ed.SearchIdx = 0
+		}
+		return
+	}
+	tot, idx := ed.Buf.CountMatchesInRange(q, ed.Cursor, rStart, rEnd, false)
+	ed.SearchTotal = tot
+	ed.SearchIdx = idx
+}
+
+func (ed *Editor) handleRefsEvent(ev input.Event) {
+	if ed.Refs.Count == 0 {
+		ed.RefsOpen = false
+		return
+	}
+	if ev.Kind == input.EvChar && ev.TextLen == 1 {
+		ch := ev.Text[0]
+		if ch == 'j' {
+			if ed.RefsSel+1 < ed.Refs.Count {
+				ed.RefsSel++
+			} else {
+				ed.RefsSel = 0
+			}
+			ed.previewSelectedRef()
+			return
+		}
+		if ch == 'k' {
+			if ed.RefsSel > 0 {
+				ed.RefsSel--
+			} else {
+				ed.RefsSel = ed.Refs.Count - 1
+			}
+			ed.previewSelectedRef()
+			return
+		}
+		if ch == 'q' {
+			ed.cancelRefsPicker()
+			return
+		}
+		return
+	}
+	if ev.Kind != input.EvKey {
+		return
+	}
+	if ev.Key == input.KeyEsc || ((ev.Mods&input.ModAlt) != 0 && ev.Key == 'r') {
+		ed.cancelRefsPicker()
+		return
+	}
+	if ev.Key == input.KeyUp || ((ev.Mods&input.ModCtrl) != 0 && ev.Key == 'p') {
+		if ed.RefsSel > 0 {
+			ed.RefsSel--
+		} else {
+			ed.RefsSel = ed.Refs.Count - 1
+		}
+		ed.previewSelectedRef()
+		return
+	}
+	if ev.Key == input.KeyDown || ((ev.Mods&input.ModCtrl) != 0 && ev.Key == 'n') {
+		if ed.RefsSel+1 < ed.Refs.Count {
+			ed.RefsSel++
+		} else {
+			ed.RefsSel = 0
+		}
+		ed.previewSelectedRef()
+		return
+	}
+	if ev.Key == input.KeyEnter {
+		ed.confirmRefsPicker()
+		return
+	}
+}
+
+func (ed *Editor) guardReadOnly() bool {
+	if !ed.ReadOnly {
+		return false
+	}
+	if ed.LargeMode {
+		ed.SetStatusStr("Read-only (large file > 8 MiB — navigate, copy, ^F search, ^G %)")
+	} else {
+		ed.SetStatusStr("Read-only buffer")
+	}
+	return true
+}
+
+func (ed *Editor) requestWindowShiftForward() bool {
+	if !ed.LargeMode {
+		return false
+	}
+	tot := ed.Buf.Len64()
+	winEnd := u64(ed.Lines.WinEnd())
+	if winEnd >= tot {
+		return false
+	}
+	nextOff := ed.WindowOff + LargeWindowStep
+	if nextOff+LargeWindowBytes > tot {
+		if tot > LargeWindowBytes {
+			nextOff = tot - LargeWindowBytes
+		} else {
+			nextOff = 0
+		}
+	}
+	ed.WantWindowOff = nextOff
+	ed.WantWindowCursorOff = winEnd
+	ed.WantLoadWindow = true
+	return true
+}
+
+func (ed *Editor) requestWindowShiftBackward() bool {
+	if !ed.LargeMode || ed.WindowOff == 0 {
+		return false
+	}
+	var prevOff u64 = 0
+	if ed.WindowOff > LargeWindowStep {
+		prevOff = ed.WindowOff - LargeWindowStep
+	}
+	targetCur := ed.WindowOff
+	if targetCur > 0 {
+		targetCur--
+	}
+	ed.WantWindowOff = prevOff
+	ed.WantWindowCursorOff = targetCur
+	ed.WantLoadWindow = true
+	return true
+}
+
+func (ed *Editor) handlePromptEvent(ev input.Event) {
+	if ev.Kind == input.EvKey && ev.Key == input.KeyEsc {
+		if ed.PromptMode == render.PromptSearch && ed.SearchTotal == 0 {
+			ed.Cursor = ed.SearchSaved
+		}
+		ed.PromptMode = render.PromptNone
+		ed.SetStatusStr("")
+		return
+	}
+	if ev.Kind == input.EvKey && ev.Key == input.KeyEnter {
+		if ed.PromptMode == render.PromptSearch {
+			if ed.PromptLen > 0 {
+				q := ed.PromptBuf[:ed.PromptLen]
+				if ed.LargeMode {
+					ed.syncLines()
+					rStart := ed.Lines.BaseOff()
+					rEnd := ed.Lines.WinEnd()
+					if pos, ok := ed.Buf.FindNextInRange(q, ed.Cursor+1, rStart, rEnd, false); ok && pos > ed.Cursor {
+						ed.Cursor = pos
+						ed.HasAnchor = false
+						ed.EnsureVisible()
+						tot, idx := ed.Buf.CountMatchesInRange(q, ed.Cursor, rStart, rEnd, false)
+						ed.SearchTotal = tot
+						ed.SearchIdx = idx
+					} else if u64(rEnd) < ed.Buf.Len64() {
+						ed.WantLargeSearch = true
+					} else {
+						ed.updateLiveSearch(rStart, false)
+					}
+				} else {
+					ed.updateLiveSearch(ed.Cursor+1, false)
+				}
+			}
+			return
+		}
+		if ed.PromptMode == render.PromptGoto {
+			q := ed.PromptBuf[:ed.PromptLen]
+			if ed.LargeMode && len(q) >= 2 && q[len(q)-1] == '%' {
+				if pct, ok := strings.ParseUint(q[:len(q)-1]); ok && pct <= 100 {
+					tot := ed.Buf.Len64()
+					target := (tot * pct) / 100
+					var winOff u64 = 0
+					if target > LargeWindowBytes/4 {
+						winOff = target - LargeWindowBytes/4
+					}
+					if winOff+LargeWindowBytes > tot && tot > LargeWindowBytes {
+						winOff = tot - LargeWindowBytes
+					}
+					ed.WantWindowOff = winOff
+					ed.WantWindowCursorOff = target
+					ed.WantLoadWindow = true
+					ed.PromptMode = render.PromptNone
+					return
+				}
+			}
+			if ln, ok := strings.ParseUint(q); ok && ln > 0 {
+				ed.JumpToLine(usize(ln))
+				ed.SetStatusStr("Jumped to line")
+			} else {
+				ed.SetStatusStr("Invalid line number (or 0..100% for large files)")
+			}
+			ed.PromptMode = render.PromptNone
+			return
+		}
+		if ed.PromptMode == render.PromptSaveAs {
+			if ed.guardReadOnly() {
+				ed.PromptMode = render.PromptNone
+				return
+			}
+			if ed.PromptLen > 0 {
+				ed.SetFileName(ed.PromptBuf[:ed.PromptLen])
+				ed.WantSave = true
+			}
+			ed.PromptMode = render.PromptNone
+			return
+		}
+	}
+	if ev.Kind == input.EvKey && ed.PromptMode == render.PromptSearch {
+		if ev.Key == input.KeyDown || (ev.Mods == input.ModCtrl && ev.Key == 'f') {
+			q := ed.PromptBuf[:ed.PromptLen]
+			if ed.LargeMode && len(q) > 0 {
+				ed.syncLines()
+				rStart := ed.Lines.BaseOff()
+				rEnd := ed.Lines.WinEnd()
+				if pos, ok := ed.Buf.FindNextInRange(q, ed.Cursor+1, rStart, rEnd, false); ok && pos > ed.Cursor {
+					ed.Cursor = pos
+					ed.HasAnchor = false
+					ed.EnsureVisible()
+					tot, idx := ed.Buf.CountMatchesInRange(q, ed.Cursor, rStart, rEnd, false)
+					ed.SearchTotal = tot
+					ed.SearchIdx = idx
+				} else if u64(rEnd) < ed.Buf.Len64() {
+					ed.WantLargeSearch = true
+				} else {
+					ed.updateLiveSearch(rStart, false)
+				}
+			} else {
+				ed.updateLiveSearch(ed.Cursor+1, false)
+			}
+			return
+		}
+		if ev.Key == input.KeyUp {
+			ed.updateLiveSearch(ed.Cursor, true)
+			return
+		}
+	}
+	if ev.Kind == input.EvKey && ev.Key == input.KeyBackspace {
+		if ed.PromptLen > 0 {
+			// Step back one UTF-8 character in PromptBuf
+			p := ed.PromptLen - 1
+			for step := usize(0); step < 3 && p > 0; step++ {
+				if !buffer.IsUTF8Cont(ed.PromptBuf[p]) {
+					break
+				}
+				p--
+			}
+			ed.PromptLen = p
+			if ed.PromptMode == render.PromptSearch {
+				ed.updateLiveSearch(ed.SearchSaved, false)
+			}
+		}
+		return
+	}
+	if ev.Kind == input.EvChar && ev.TextLen > 0 {
+		tl := usize(ev.TextLen)
+		if ed.PromptLen+tl <= MaxPromptLen {
+			for i := usize(0); i < tl; i++ {
+				ed.PromptBuf[ed.PromptLen+i] = ev.Text[i]
+			}
+			ed.PromptLen += tl
+			if ed.PromptMode == render.PromptSearch {
+				ed.updateLiveSearch(ed.SearchSaved, false)
+			}
+		}
+	}
+}
+
+func (ed *Editor) handleMouseEvent(ev input.Event) {
+	ed.syncLines()
+	textRows := usize(1)
+	if ed.ScreenRows > 2 {
+		textRows = ed.ScreenRows - 2
+	}
+	total := ed.Lines.LineCount()
+
+	if ev.MouseKind == input.MouseWheelUp {
+		if ed.ScrollRow >= 3 {
+			ed.ScrollRow -= 3
+		} else {
+			ed.ScrollRow = 0
+		}
+		return
+	}
+	if ev.MouseKind == input.MouseWheelDown {
+		if ed.ScrollRow+3 < total {
+			ed.ScrollRow += 3
+		} else if total > 0 {
+			ed.ScrollRow = total - 1
+		}
+		return
+	}
+	if ev.MouseKind == input.MousePress || ev.MouseKind == input.MouseDrag {
+		if ev.Row >= textRows {
+			return
+		}
+		row := ed.ScrollRow + ev.Row
+		if row >= total {
+			row = total - 1
+		}
+		gutter := render.GutterWidth(total)
+		var vcol usize = ed.ScrollCol
+		if ev.Col >= gutter {
+			vcol = ed.ScrollCol + (ev.Col - gutter)
+		}
+		pos := ed.Lines.OffsetForDisplayColST(&ed.Buf, row, vcol, ed.TabWidth)
+		if ev.MouseKind == input.MousePress {
+			if (ev.Mods & input.ModShift) != 0 {
+				ed.beginOrKeepSelection(true)
+			} else {
+				ed.Anchor = pos
+				ed.HasAnchor = false
+			}
+		} else {
+			// MouseDrag extends selection from press anchor
+			if !ed.HasAnchor {
+				ed.Anchor = ed.Cursor
+				ed.HasAnchor = true
+			}
+		}
+		ed.Cursor = pos
+		ed.HasDesired = false
+	}
+}
+
+// HandleEvent processes a single parsed input Event (key, char, mouse, or paste).
+func (ed *Editor) HandleEvent(ev input.Event) {
+	if ev.Kind == input.EvNone {
+		return
+	}
+	ed.NeedRedraw = true
+
+	// Bracketed paste mode: insert raw text cleanly without triggering auto-indent or shortcuts
+	if ev.Kind == input.EvPasteStart {
+		ed.InPaste = true
+		ed.PasteGroupID = ed.Buf.NextGroup()
+		_ = ed.deleteSelection(ed.PasteGroupID)
+		return
+	}
+	if ev.Kind == input.EvPasteEnd {
+		ed.InPaste = false
+		ed.PasteGroupID = 0
+		ed.EnsureVisible()
+		return
+	}
+	if ed.InPaste {
+		if ed.ReadOnly {
+			return
+		}
+		if ev.Kind == input.EvChar && ev.TextLen > 0 {
+			curBefore := ed.Cursor
+			tl := usize(ev.TextLen)
+			if ed.Buf.Insert(ed.Cursor, ev.Text[:tl]) {
+				ed.Cursor += tl
+				ed.Buf.CommitVersion(curBefore, ed.Cursor, ed.PasteGroupID, false)
+			}
+		} else if ev.Kind == input.EvKey && ev.Key == input.KeyEnter {
+			var nl [1]byte
+			nl[0] = '\n'
+			curBefore := ed.Cursor
+			if ed.Buf.Insert(ed.Cursor, nl[:]) {
+				ed.Cursor++
+				ed.Buf.CommitVersion(curBefore, ed.Cursor, ed.PasteGroupID, false)
+			}
+		} else if ev.Kind == input.EvKey && ev.Key == input.KeyTab {
+			var tb [1]byte
+			tb[0] = '\t'
+			curBefore := ed.Cursor
+			if ed.Buf.Insert(ed.Cursor, tb[:]) {
+				ed.Cursor++
+				ed.Buf.CommitVersion(curBefore, ed.Cursor, ed.PasteGroupID, false)
+			}
+		}
+		return
+	}
+
+	// Clear transient quit warning on any key other than Ctrl+Q
+	if !(ev.Kind == input.EvKey && ev.Mods == input.ModCtrl && ev.Key == 'q') {
+		ed.QuitWarned = false
+	}
+
+	if ed.PalOpen {
+		ed.handlePaletteEvent(ev)
+		return
+	}
+
+	if ed.PromptMode != render.PromptNone {
+		ed.handlePromptEvent(ev)
+		return
+	}
+
+	if ed.RefsOpen {
+		ed.handleRefsEvent(ev)
+		return
+	}
+
+	if ev.Kind == input.EvMouse {
+		ed.handleMouseEvent(ev)
+		return
+	}
+
+	// Clear transient status message & hover popup on active editing
+	ed.StatusLen = 0
+	if !(ev.Kind == input.EvKey && (ev.Mods&input.ModAlt) != 0 && ev.Key == 'k') {
+		ed.HoverLen = 0
+	}
+
+	// Printable UTF-8 character
+	if ev.Kind == input.EvChar && ev.TextLen > 0 {
+		if ed.guardReadOnly() {
+			return
+		}
+		tl := usize(ev.TextLen)
+		var gid u32 = 0
+		allowCoalesce := true
+		if ed.HasAnchor && ed.Anchor != ed.Cursor {
+			gid = ed.Buf.NextGroup()
+			_ = ed.deleteSelection(gid)
+			allowCoalesce = false
+		}
+		curBefore := ed.Cursor
+		if ed.Buf.Insert(ed.Cursor, ev.Text[:tl]) {
+			ed.Cursor += tl
+			ed.Buf.CommitVersion(curBefore, ed.Cursor, gid, allowCoalesce)
+		} else {
+			ed.SetStatusStr("Flushing edit log...")
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+
+	if ev.Kind != input.EvKey {
+		return
+	}
+
+	shift := (ev.Mods & input.ModShift) != 0
+	ctrl := (ev.Mods & input.ModCtrl) != 0
+	alt := (ev.Mods & input.ModAlt) != 0
+
+	// --- Control shortcuts ---
+	if ctrl && !alt {
+		if ev.Key == 'q' {
+			if ed.Buf.IsDirty() && !ed.QuitWarned {
+				ed.QuitWarned = true
+				ed.SetStatusStr("Unsaved changes! Press Ctrl+Q again to quit, or Ctrl+S to save.")
+				return
+			}
+			ed.WantQuit = true
+			return
+		}
+		if ev.Key == 's' {
+			if ed.guardReadOnly() {
+				return
+			}
+			if ed.FileNameLen == 0 {
+				ed.PromptMode = render.PromptSaveAs
+				ed.PromptLen = 0
+				return
+			}
+			ed.WantSave = true
+			return
+		}
+		if ev.Key == 'z' {
+			if ed.guardReadOnly() {
+				return
+			}
+			if shift {
+				if newCur, ok := ed.Buf.Redo(); ok {
+					ed.Cursor = newCur
+					ed.HasAnchor = false
+					ed.HasDesired = false
+					ed.SetStatusStr("Redo")
+					ed.ensureCursorInWindow()
+					ed.EnsureVisible()
+				}
+				return
+			}
+			if newCur, ok := ed.Buf.Undo(); ok {
+				ed.Cursor = newCur
+				ed.HasAnchor = false
+				ed.HasDesired = false
+				ed.SetStatusStr("Undo")
+				ed.ensureCursorInWindow()
+				ed.EnsureVisible()
+			} else {
+				ed.SetStatusStr("Nothing to undo")
+			}
+			return
+		}
+		if ev.Key == 'y' {
+			if ed.guardReadOnly() {
+				return
+			}
+			if newCur, ok := ed.Buf.Redo(); ok {
+				ed.Cursor = newCur
+				ed.HasAnchor = false
+				ed.HasDesired = false
+				ed.SetStatusStr("Redo")
+				ed.ensureCursorInWindow()
+				ed.EnsureVisible()
+			} else {
+				ed.SetStatusStr("Nothing to redo")
+			}
+			return
+		}
+		if ev.Key == 'a' {
+			ed.Anchor = 0
+			ed.Cursor = ed.Buf.Len()
+			ed.HasAnchor = ed.Cursor > 0
+			ed.HasDesired = false
+			return
+		}
+		if ev.Key == 'c' {
+			if s, e, ok := ed.SelectionRange(); ok {
+				ed.copyToClipboard(s, e-s)
+				ed.SetStatusStr("Copied selection")
+			} else {
+				ed.syncLines()
+				row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+				ls := ed.Lines.LineStart(row)
+				le := ed.Lines.LineRawEndST(&ed.Buf, row)
+				ed.copyToClipboard(ls, le-ls)
+				ed.SetStatusStr("Copied line")
+			}
+			return
+		}
+		if ev.Key == 'x' {
+			if ed.guardReadOnly() {
+				return
+			}
+			if s, e, ok := ed.SelectionRange(); ok {
+				ed.copyToClipboard(s, e-s)
+				gid := ed.Buf.NextGroup()
+				_ = ed.deleteSelection(gid)
+				ed.SetStatusStr("Cut selection")
+				ed.EnsureVisible()
+			} else {
+				ed.deleteCurrentLine()
+				ed.SetStatusStr("Cut line")
+				ed.EnsureVisible()
+			}
+			return
+		}
+		if ev.Key == 'v' {
+			if ed.guardReadOnly() {
+				return
+			}
+			ed.pasteFromClipboard()
+			return
+		}
+		if ev.Key == 'f' {
+			ed.PromptMode = render.PromptSearch
+			ed.SearchSaved = ed.Cursor
+			// Pre-fill search with current selection if short and single-line
+			if s, e, ok := ed.SelectionRange(); ok && e-s <= 64 {
+				singleLine := true
+				for p := s; p < e; p++ {
+					if ed.Buf.ByteAt(p) == '\n' {
+						singleLine = false
+						break
+					}
+				}
+				if singleLine {
+					ed.PromptLen = ed.Buf.CopyRange(s, e-s, ed.PromptBuf[:e-s])
+				}
+			}
+			ed.updateLiveSearch(ed.Cursor, false)
+			return
+		}
+		if ev.Key == 'g' {
+			ed.PromptMode = render.PromptGoto
+			ed.PromptLen = 0
+			return
+		}
+		if ev.Key == 'd' {
+			if ed.guardReadOnly() {
+				return
+			}
+			ed.duplicateLine()
+			ed.EnsureVisible()
+			return
+		}
+		if ev.Key == 'k' {
+			if ed.guardReadOnly() {
+				return
+			}
+			ed.deleteCurrentLine()
+			ed.EnsureVisible()
+			return
+		}
+		if ev.Key == 'p' {
+			ed.OpenPalette("")
+			return
+		}
+		if ev.Key == 'o' {
+			ed.JumpBack()
+			return
+		}
+		if ev.Key == ']' {
+			if !ed.LspActive {
+				ed.SetStatusStr("LSP inactive (open a .fc file with finc installed)")
+				return
+			}
+			ed.syncLines()
+			r, c := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ed.DefLine = r
+			ed.DefCol = c
+			ed.WantDef = true
+			return
+		}
+	}
+
+	// --- Alt shortcuts: Move line, LSP Hover (Alt+K), Go to Def (Alt+G), Jump Back (Alt+Left), Next/Prev Diag (Alt+N/P) ---
+	if alt && !ctrl {
+		if ev.Key == input.KeyUp {
+			if ed.guardReadOnly() {
+				return
+			}
+			ed.moveLine(-1)
+			ed.EnsureVisible()
+			return
+		}
+		if ev.Key == input.KeyDown {
+			if ed.guardReadOnly() {
+				return
+			}
+			ed.moveLine(1)
+			ed.EnsureVisible()
+			return
+		}
+		if ev.Key == input.KeyLeft {
+			ed.JumpBack()
+			return
+		}
+		if ev.Key == 'k' {
+			if ed.HoverLen > 0 {
+				ed.HoverLen = 0
+				return
+			}
+			ed.triggerHover()
+			return
+		}
+		if ev.Key == 'g' {
+			if !ed.LspActive {
+				ed.SetStatusStr("LSP inactive (open a .fc file with finc installed)")
+				return
+			}
+			ed.syncLines()
+			r, c := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ed.DefLine = r
+			ed.DefCol = c
+			ed.WantDef = true
+			return
+		}
+		if ev.Key == 'r' {
+			if !ed.LspActive {
+				ed.SetStatusStr("LSP inactive (open a .fc file with finc installed)")
+				return
+			}
+			ed.syncLines()
+			r, c := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ed.RefsLine = r
+			ed.RefsCol = c
+			ed.WantRefs = true
+			return
+		}
+		if ev.Key == 'n' {
+			ed.JumpDiagnostic(1)
+			return
+		}
+		if ev.Key == 'p' {
+			ed.JumpDiagnostic(-1)
+			return
+		}
+	}
+
+	// F12 -> Go to Definition; Shift+F12 -> Find References
+	if ev.Key == input.KeyF12 {
+		if !ed.LspActive {
+			ed.SetStatusStr("LSP inactive (open a .fc file with finc installed)")
+			return
+		}
+		ed.syncLines()
+		r, c := ed.Lines.OffsetToRowCol(ed.Cursor)
+		if shift {
+			ed.RefsLine = r
+			ed.RefsCol = c
+			ed.WantRefs = true
+		} else {
+			ed.DefLine = r
+			ed.DefCol = c
+			ed.WantDef = true
+		}
+		return
+	}
+
+	// --- Editing keys ---
+	if ev.Key == input.KeyEsc {
+		ed.ClearSelection()
+		return
+	}
+	if ev.Key == input.KeyEnter {
+		if ed.guardReadOnly() {
+			return
+		}
+		ed.insertNewlineAutoIndent()
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyTab {
+		if ed.guardReadOnly() {
+			return
+		}
+		if shift {
+			// Unindent current line by up to 4 spaces or 1 tab
+			ed.syncLines()
+			row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ls := ed.Lines.LineStart(row)
+			le := ed.Lines.LineEndST(&ed.Buf, row)
+			rem := usize(0)
+			if ls < le && ed.Buf.ByteAt(ls) == '\t' {
+				rem = 1
+			} else {
+				for k := usize(0); k < ed.TabWidth && ls+k < le; k++ {
+					if ed.Buf.ByteAt(ls+k) != ' ' {
+						break
+					}
+					rem++
+				}
+			}
+			if rem > 0 {
+				gid := ed.Buf.NextGroup()
+				curBefore := ed.Cursor
+				newCur := ed.Cursor
+				if newCur >= ls+rem {
+					newCur -= rem
+				} else {
+					newCur = ls
+				}
+				_ = ed.Buf.Delete(ls, rem)
+				ed.Cursor = newCur
+				ed.Buf.CommitVersion(curBefore, newCur, gid, false)
+				ed.HasDesired = false
+				ed.EnsureVisible()
+			}
+			return
+		}
+		// Insert tab (or spaces)
+		gid := ed.Buf.NextGroup()
+		_ = ed.deleteSelection(gid)
+		var tb [1]byte
+		tb[0] = '\t'
+		curBefore := ed.Cursor
+		if ed.Buf.Insert(ed.Cursor, tb[:]) {
+			ed.Cursor++
+			ed.Buf.CommitVersion(curBefore, ed.Cursor, gid, false)
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyBackspace {
+		if ed.guardReadOnly() {
+			return
+		}
+		if ed.HasAnchor && ed.Anchor != ed.Cursor {
+			gid := ed.Buf.NextGroup()
+			_ = ed.deleteSelection(gid)
+			ed.EnsureVisible()
+			return
+		}
+		if ed.Cursor == 0 {
+			return
+		}
+		var prev usize = 0
+		if ctrl {
+			prev = ed.Buf.PrevWord(ed.Cursor)
+		} else {
+			prev = ed.Buf.PrevChar(ed.Cursor)
+		}
+		gid := ed.Buf.NextGroup()
+		curBefore := ed.Cursor
+		_ = ed.Buf.Delete(prev, ed.Cursor-prev)
+		ed.Cursor = prev
+		ed.Buf.CommitVersion(curBefore, prev, gid, false)
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyDelete {
+		if ed.guardReadOnly() {
+			return
+		}
+		if ed.HasAnchor && ed.Anchor != ed.Cursor {
+			gid := ed.Buf.NextGroup()
+			_ = ed.deleteSelection(gid)
+			ed.EnsureVisible()
+			return
+		}
+		if ed.Cursor >= ed.Buf.Len() {
+			return
+		}
+		var next usize = 0
+		if ctrl {
+			next = ed.Buf.NextWord(ed.Cursor)
+		} else {
+			next = ed.Buf.NextChar(ed.Cursor)
+		}
+		gid := ed.Buf.NextGroup()
+		curBefore := ed.Cursor
+		_ = ed.Buf.Delete(ed.Cursor, next-ed.Cursor)
+		ed.Buf.CommitVersion(curBefore, ed.Cursor, gid, false)
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+
+	// --- Navigation (with Shift selection support) ---
+	ed.syncLines()
+	if ev.Key == input.KeyLeft {
+		if !shift && ed.HasAnchor && ed.Anchor != ed.Cursor {
+			s, _, _ := ed.SelectionRange()
+			ed.Cursor = s
+			ed.ClearSelection()
+		} else {
+			ed.beginOrKeepSelection(shift)
+			if ctrl {
+				ed.Cursor = ed.Buf.PrevWord(ed.Cursor)
+			} else {
+				ed.Cursor = ed.Buf.PrevChar(ed.Cursor)
+			}
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyRight {
+		if !shift && ed.HasAnchor && ed.Anchor != ed.Cursor {
+			_, e, _ := ed.SelectionRange()
+			ed.Cursor = e
+			ed.ClearSelection()
+		} else {
+			ed.beginOrKeepSelection(shift)
+			if ctrl {
+				ed.Cursor = ed.Buf.NextWord(ed.Cursor)
+			} else {
+				ed.Cursor = ed.Buf.NextChar(ed.Cursor)
+			}
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyUp || ev.Key == input.KeyDown {
+		ed.beginOrKeepSelection(shift)
+		row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+		if !ed.HasDesired {
+			ed.DesiredCol = ed.Lines.DisplayColST(&ed.Buf, row, ed.Cursor, ed.TabWidth)
+			ed.HasDesired = true
+		}
+		if ev.Key == input.KeyUp {
+			if row > 0 {
+				ed.Cursor = ed.Lines.OffsetForDisplayColST(&ed.Buf, row-1, ed.DesiredCol, ed.TabWidth)
+			} else if ed.requestWindowShiftBackward() {
+				return
+			} else {
+				ed.Cursor = 0
+			}
+		} else {
+			total := ed.Lines.LineCount()
+			if row+1 < total {
+				ed.Cursor = ed.Lines.OffsetForDisplayColST(&ed.Buf, row+1, ed.DesiredCol, ed.TabWidth)
+			} else if ed.requestWindowShiftForward() {
+				return
+			} else {
+				ed.Cursor = ed.Buf.Len()
+			}
+		}
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyHome {
+		ed.beginOrKeepSelection(shift)
+		if ctrl {
+			if ed.LargeMode && ed.WindowOff > 0 {
+				ed.WantWindowOff = 0
+				ed.WantWindowCursorOff = 0
+				ed.WantLoadWindow = true
+				return
+			}
+			ed.Cursor = 0
+		} else {
+			// Smart Home: toggle between first non-whitespace and line start
+			row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ls := ed.Lines.LineStart(row)
+			le := ed.Lines.LineEndST(&ed.Buf, row)
+			firstNonWS := ls
+			for step := usize(0); step < le-ls && firstNonWS < le; step++ {
+				b := ed.Buf.ByteAt(firstNonWS)
+				if b != ' ' && b != '\t' {
+					break
+				}
+				firstNonWS++
+			}
+			if ed.Cursor == firstNonWS {
+				ed.Cursor = ls
+			} else {
+				ed.Cursor = firstNonWS
+			}
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyEnd {
+		ed.beginOrKeepSelection(shift)
+		if ctrl {
+			tot := ed.Buf.Len64()
+			if ed.LargeMode && u64(ed.Lines.WinEnd()) < tot {
+				var endWin u64 = 0
+				if tot > LargeWindowBytes {
+					endWin = tot - LargeWindowBytes
+				}
+				ed.WantWindowOff = endWin
+				ed.WantWindowCursorOff = tot
+				ed.WantLoadWindow = true
+				return
+			}
+			ed.Cursor = ed.Buf.Len()
+		} else {
+			row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ed.Cursor = ed.Lines.LineEndST(&ed.Buf, row)
+		}
+		ed.HasDesired = false
+		ed.EnsureVisible()
+		return
+	}
+	if ev.Key == input.KeyPageUp || ev.Key == input.KeyPageDown {
+		ed.beginOrKeepSelection(shift)
+		row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+		if !ed.HasDesired {
+			ed.DesiredCol = ed.Lines.DisplayColST(&ed.Buf, row, ed.Cursor, ed.TabWidth)
+			ed.HasDesired = true
+		}
+		page := usize(10)
+		if ed.ScreenRows > 4 {
+			page = ed.ScreenRows - 3
+		}
+		total := ed.Lines.LineCount()
+		var target usize = row
+		if ev.Key == input.KeyPageUp {
+			if row == 0 && ed.requestWindowShiftBackward() {
+				return
+			}
+			if row > page {
+				target = row - page
+			} else {
+				target = 0
+			}
+		} else {
+			if row+1 >= total && ed.requestWindowShiftForward() {
+				return
+			}
+			if row+page < total {
+				target = row + page
+			} else {
+				target = total - 1
+			}
+		}
+		ed.Cursor = ed.Lines.OffsetForDisplayColST(&ed.Buf, target, ed.DesiredCol, ed.TabWidth)
+		ed.EnsureVisible()
+		return
+	}
+}

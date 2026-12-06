@@ -1,0 +1,1363 @@
+// Package core — VS Code-style Command Palette (`Ctrl+P`) with zero-allocation
+// fuzzy search across Commands, Project Declarations (`@`), Workspace Files (`#`), and Lines (`:`).
+package core pure
+
+import (
+	"std/datalog"
+	"std/fuzzy"
+	"std/strings"
+	"github.com/fincore-lang/edit/buffer"
+	"github.com/fincore-lang/edit/input"
+	"github.com/fincore-lang/edit/lsp"
+	"github.com/fincore-lang/edit/render"
+	"github.com/fincore-lang/edit/syntax"
+)
+
+const (
+	MaxWorkspaceFiles   usize = 512
+	MaxFileArenaBytes   usize = 32768
+	MaxWorkspaceSymbols usize = 2048
+	MaxSymArenaBytes    usize = 65536
+	CurBufFileIdx       u16   = 65535
+	MaxPalQueryLen      usize = 128
+	MaxPalMatches       usize = 512
+
+	PalCmdSave       u8 = 1
+	PalCmdFind       u8 = 2
+	PalCmdGotoLine   u8 = 3
+	PalCmdGotoSymbol u8 = 4
+	PalCmdOpenFile   u8 = 5
+	PalCmdGotoDef    u8 = 6
+	PalCmdFindRefs   u8 = 7
+	PalCmdHover      u8 = 8
+	PalCmdJumpBack   u8 = 9
+	PalCmdNextDiag   u8 = 10
+	PalCmdPrevDiag   u8 = 11
+	PalCmdUndo       u8 = 12
+	PalCmdRedo       u8 = 13
+	PalCmdSelectAll  u8 = 14
+	PalCmdCopy       u8 = 15
+	PalCmdCut        u8 = 16
+	PalCmdPaste      u8 = 17
+	PalCmdDupLine    u8 = 18
+	PalCmdDelLine    u8 = 19
+	PalCmdQuit       u8 = 20
+	PalCmdDatalog    u8 = 21
+	PalCmdCount      usize = 21
+)
+
+// FileList stores up to MaxWorkspaceFiles relative paths in a caller-owned byte arena (slab-backed).
+type FileList struct {
+	Arena []byte
+	Used  usize
+	Off   [MaxWorkspaceFiles]u32
+	Len   [MaxWorkspaceFiles]u16
+	Count usize
+}
+
+func (fl *FileList) Reset() {
+	fl.Used = 0
+	fl.Count = 0
+}
+
+func (fl *FileList) Add(path const []byte) bool {
+	n := len(path)
+	if n == 0 || fl.Count >= MaxWorkspaceFiles || fl.Used+n > len(fl.Arena) || n > 65535 {
+		return false
+	}
+	off := fl.Used
+	for i := usize(0); i < n; i++ {
+		fl.Arena[off+i] = path[i]
+	}
+	fl.Off[fl.Count] = u32(off)
+	fl.Len[fl.Count] = u16(n)
+	fl.Used += n
+	fl.Count++
+	return true
+}
+
+func (fl const *FileList) Get(idx usize) const []byte {
+	if idx >= fl.Count {
+		return fl.Arena[:0]
+	}
+	o := usize(fl.Off[idx])
+	l := usize(fl.Len[idx])
+	return fl.Arena[o : o+l]
+}
+
+// WorkspaceSymbols stores top-level declarations across the entire project in caller-owned byte arena.
+type WorkspaceSymbols struct {
+	Arena   []byte
+	Used    usize
+	NameOff [MaxWorkspaceSymbols]u32
+	NameLen [MaxWorkspaceSymbols]u16
+	FileIdx [MaxWorkspaceSymbols]u16 // index into Editor.Files, or CurBufFileIdx for active buffer
+	Kind    [MaxWorkspaceSymbols]u8
+	Line    [MaxWorkspaceSymbols]u32 // 0-based
+	Col     [MaxWorkspaceSymbols]u16 // 0-based
+	Count   usize
+}
+
+func (ws *WorkspaceSymbols) Reset() {
+	ws.Used = 0
+	ws.Count = 0
+}
+
+func (ws *WorkspaceSymbols) Add(name const []byte, fileIdx u16, kind u8, line usize, col usize) bool {
+	n := len(name)
+	if n == 0 || ws.Count >= MaxWorkspaceSymbols || ws.Used+n > len(ws.Arena) || n > 65535 {
+		return false
+	}
+	off := ws.Used
+	for i := usize(0); i < n; i++ {
+		ws.Arena[off+i] = name[i]
+	}
+	ws.NameOff[ws.Count] = u32(off)
+	ws.NameLen[ws.Count] = u16(n)
+	ws.FileIdx[ws.Count] = fileIdx
+	ws.Kind[ws.Count] = kind
+	ws.Line[ws.Count] = u32(line)
+	ws.Col[ws.Count] = u16(col)
+	ws.Used += n
+	ws.Count++
+	return true
+}
+
+func (ws const *WorkspaceSymbols) Name(idx usize) const []byte {
+	if idx >= ws.Count {
+		return ws.Arena[:0]
+	}
+	o := usize(ws.NameOff[idx])
+	l := usize(ws.NameLen[idx])
+	return ws.Arena[o : o+l]
+}
+
+func palCmdInfo(idx usize) (u8, string, string) {
+	if idx == 0 {
+		return PalCmdSave, "File: Save", "Ctrl+S"
+	}
+	if idx == 1 {
+		return PalCmdOpenFile, "File: Open File (#)", "Ctrl+P #"
+	}
+	if idx == 2 {
+		return PalCmdGotoSymbol, "Go to Symbol in Project (@)", "Ctrl+P @"
+	}
+	if idx == 3 {
+		return PalCmdDatalog, "Datalog: Code Queries (?)", "Ctrl+P ?"
+	}
+	if idx == 4 {
+		return PalCmdGotoLine, "Go to Line (:)", "Ctrl+G"
+	}
+	if idx == 5 {
+		return PalCmdFind, "Edit: Find in File", "Ctrl+F"
+	}
+	if idx == 6 {
+		return PalCmdGotoDef, "LSP: Go to Definition", "F12"
+	}
+	if idx == 7 {
+		return PalCmdFindRefs, "LSP: Find References", "Alt+R"
+	}
+	if idx == 8 {
+		return PalCmdHover, "LSP: Show Hover Info", "Alt+K"
+	}
+	if idx == 9 {
+		return PalCmdJumpBack, "Navigate: Jump Back", "Alt+Left"
+	}
+	if idx == 10 {
+		return PalCmdNextDiag, "LSP: Next Diagnostic", "Alt+N"
+	}
+	if idx == 11 {
+		return PalCmdPrevDiag, "LSP: Previous Diagnostic", "Alt+P"
+	}
+	if idx == 12 {
+		return PalCmdUndo, "Edit: Undo", "Ctrl+Z"
+	}
+	if idx == 13 {
+		return PalCmdRedo, "Edit: Redo", "Ctrl+Y"
+	}
+	if idx == 14 {
+		return PalCmdSelectAll, "Selection: Select All", "Ctrl+A"
+	}
+	if idx == 15 {
+		return PalCmdCopy, "Edit: Copy", "Ctrl+C"
+	}
+	if idx == 16 {
+		return PalCmdCut, "Edit: Cut", "Ctrl+X"
+	}
+	if idx == 17 {
+		return PalCmdPaste, "Edit: Paste", "Ctrl+V"
+	}
+	if idx == 18 {
+		return PalCmdDupLine, "Edit: Duplicate Line", "Ctrl+D"
+	}
+	if idx == 19 {
+		return PalCmdDelLine, "Edit: Delete Line", "Ctrl+K"
+	}
+	return PalCmdQuit, "File: Quit Editor", "Ctrl+Q"
+}
+
+func palIsIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func skipWS(line const []byte, p usize) usize {
+	for p < len(line) && (line[p] == ' ' || line[p] == '\t') {
+		p++
+	}
+	return p
+}
+
+func readIdent(line const []byte, p usize) (usize, usize) {
+	start := p
+	for p < len(line) && palIsIdentChar(line[p]) {
+		p++
+	}
+	return start, p
+}
+
+// parseDeclLine extracts a top-level declaration (kind, nameStart, nameEnd) from a single line.
+func parseDeclLine(line const []byte, lang u8) (u8, usize, usize) {
+	if len(line) == 0 {
+		return 0, 0, 0
+	}
+	// Only consider top-level (col 0) declarations for fast, noise-free outlines
+	if line[0] == ' ' || line[0] == '\t' || line[0] == '/' || line[0] == '#' {
+		return 0, 0, 0
+	}
+	p := usize(0)
+	if strings.HasPrefixStr(line[p:], "driver ") {
+		p += 7
+	} else if strings.HasPrefixStr(line[p:], "export ") {
+		p += 7
+	} else if strings.HasPrefixStr(line[p:], "pub ") {
+		p += 4
+	}
+	p = skipWS(line, p)
+
+	var kind u8 = 0
+	var nameStart usize = 0
+	var nameEnd usize = 0
+
+	if strings.HasPrefixStr(line[p:], "func ") {
+		p = skipWS(line, p+5)
+		if p < len(line) && line[p] == '(' {
+			// Method receiver: `func (ed *Editor) Name(...)`
+			for p < len(line) && line[p] != ')' {
+				p++
+			}
+			if p < len(line) && line[p] == ')' {
+				p = skipWS(line, p+1)
+				nameStart, nameEnd = readIdent(line, p)
+				kind = lsp.SymKindMethod
+			}
+		} else {
+			nameStart, nameEnd = readIdent(line, p)
+			kind = lsp.SymKindFunc
+		}
+	} else if strings.HasPrefixStr(line[p:], "type ") {
+		p = skipWS(line, p+5)
+		nameStart, nameEnd = readIdent(line, p)
+		kind = lsp.SymKindStruct
+		rest := line[nameEnd:]
+		if strings.ContainsStr(rest, " enum ") || strings.ContainsStr(rest, " enum{") {
+			kind = lsp.SymKindEnum
+		} else if strings.ContainsStr(rest, " trait ") || strings.ContainsStr(rest, " interface ") {
+			kind = lsp.SymKindTrait
+		}
+	} else if strings.HasPrefixStr(line[p:], "effect ") {
+		p = skipWS(line, p+7)
+		nameStart, nameEnd = readIdent(line, p)
+		kind = lsp.SymKindTrait
+	} else if strings.HasPrefixStr(line[p:], "fn ") && lang == syntax.LangRust {
+		p = skipWS(line, p+3)
+		nameStart, nameEnd = readIdent(line, p)
+		kind = lsp.SymKindFunc
+	} else if strings.HasPrefixStr(line[p:], "struct ") && (lang == syntax.LangRust || lang == syntax.LangC) {
+		p = skipWS(line, p+7)
+		nameStart, nameEnd = readIdent(line, p)
+		kind = lsp.SymKindStruct
+	} else if strings.HasPrefixStr(line[p:], "enum ") && (lang == syntax.LangRust || lang == syntax.LangC) {
+		p = skipWS(line, p+5)
+		nameStart, nameEnd = readIdent(line, p)
+		kind = lsp.SymKindEnum
+	} else if strings.HasPrefixStr(line[p:], "trait ") && lang == syntax.LangRust {
+		p = skipWS(line, p+6)
+		nameStart, nameEnd = readIdent(line, p)
+		kind = lsp.SymKindTrait
+	} else if strings.HasPrefixStr(line[p:], "def ") && lang == syntax.LangPython {
+		p = skipWS(line, p+4)
+		nameStart, nameEnd = readIdent(line, p)
+		kind = lsp.SymKindFunc
+	} else if strings.HasPrefixStr(line[p:], "class ") && lang == syntax.LangPython {
+		p = skipWS(line, p+6)
+		nameStart, nameEnd = readIdent(line, p)
+		kind = lsp.SymKindStruct
+	} else if strings.HasPrefixStr(line[p:], "const ") && !strings.HasPrefixStr(line[p:], "const (") {
+		p = skipWS(line, p+6)
+		nameStart, nameEnd = readIdent(line, p)
+		kind = lsp.SymKindConst
+	} else if strings.HasPrefixStr(line[p:], "var ") && !strings.HasPrefixStr(line[p:], "var (") {
+		p = skipWS(line, p+4)
+		nameStart, nameEnd = readIdent(line, p)
+		kind = lsp.SymKindVar
+	}
+	return kind, nameStart, nameEnd
+}
+
+// ScanBufferWorkspaceSymbols appends top-level declarations from the live SumTree into `out`.
+func ScanBufferWorkspaceSymbols(buf *buffer.SumTree, lines *buffer.LineIndex, lang u8, fileIdx u16, out *WorkspaceSymbols) {
+	lines.SyncST(buf)
+	total := lines.LineCount()
+	var lineBuf [256]byte
+
+	for row := usize(0); row < total && out.Count < MaxWorkspaceSymbols; row++ {
+		ls := lines.LineStart(row)
+		le := lines.LineEndST(buf, row)
+		ll := le - ls
+		if ll == 0 {
+			continue
+		}
+		if ll > len(lineBuf) {
+			ll = len(lineBuf)
+		}
+		n := buf.CopyRange(ls, ll, lineBuf[:ll])
+		kind, ns, ne := parseDeclLine(lineBuf[:n], lang)
+		if kind != 0 && ne > ns {
+			_ = out.Add(lineBuf[ns:ne], fileIdx, kind, row, ns)
+		}
+	}
+}
+
+// ScanBytesWorkspaceSymbols appends top-level declarations from raw file bytes into `out`.
+func ScanBytesWorkspaceSymbols(src const []byte, lang u8, fileIdx u16, out *WorkspaceSymbols) {
+	n := len(src)
+	pos := usize(0)
+	row := usize(0)
+	for step := usize(0); step < 65536 && pos < n && out.Count < MaxWorkspaceSymbols; step++ {
+		eol := pos
+		for eol < n && src[eol] != '\n' {
+			eol++
+		}
+		lineEnd := eol
+		if lineEnd > pos && src[lineEnd-1] == '\r' {
+			lineEnd--
+		}
+		if lineEnd > pos {
+			checkEnd := lineEnd
+			if checkEnd-pos > 256 {
+				checkEnd = pos + 256
+			}
+			line := src[pos:checkEnd]
+			kind, ns, ne := parseDeclLine(line, lang)
+			if kind != 0 && ne > ns {
+				_ = out.Add(line[ns:ne], fileIdx, kind, row, ns)
+			}
+		}
+		pos = eol + 1
+		row++
+	}
+}
+
+func (ed *Editor) paletteModeAndFilter() (u8, const []byte) {
+	q := ed.PalQuery[:ed.PalQueryLen]
+	if len(q) == 0 {
+		return render.PaletteModeCommands, q
+	}
+	c0 := q[0]
+	if c0 == '@' {
+		return render.PaletteModeSymbols, strings.TrimSpace(q[1:])
+	}
+	if c0 == '#' {
+		return render.PaletteModeFiles, strings.TrimSpace(q[1:])
+	}
+	if c0 == '?' {
+		return render.PaletteModeDatalog, strings.TrimSpace(q[1:])
+	}
+	if c0 == ':' {
+		return render.PaletteModeLine, strings.TrimSpace(q[1:])
+	}
+	if c0 == '>' {
+		return render.PaletteModeCommands, strings.TrimSpace(q[1:])
+	}
+	return render.PaletteModeCommands, strings.TrimSpace(q)
+}
+
+// OpenPalette opens the VS Code-style Command Palette with an optional prefix ("", "@", "#", ":").
+func (ed *Editor) OpenPalette(initial string) {
+	ed.RefsOpen = false
+	ed.PromptMode = render.PromptNone
+	ed.HoverLen = 0
+	ed.StatusLen = 0
+
+	for i := usize(0); i < ed.FileNameLen; i++ {
+		ed.PalOrigPath[i] = ed.FileName[i]
+	}
+	ed.PalOrigPathLen = ed.FileNameLen
+	ed.PalOrigCursor = ed.Cursor
+	ed.PalOrigScroll = ed.ScrollRow
+	ed.PalPreviewed = false
+	ed.PalOpen = true
+	ed.PalSel = 0
+
+	initB := const []byte(initial)
+	n := len(initB)
+	if n > MaxPalQueryLen {
+		n = MaxPalQueryLen
+	}
+	for i := usize(0); i < n; i++ {
+		ed.PalQuery[i] = initB[i]
+	}
+	ed.PalQueryLen = n
+
+	// Populate active buffer symbols immediately; main loop then scans the full workspace index
+	ed.WsSymbols.Reset()
+	ScanBufferWorkspaceSymbols(&ed.Buf, &ed.Lines, ed.Lang, CurBufFileIdx, &ed.WsSymbols)
+	ed.WantScanFiles = true
+
+	ed.RefreshPalette()
+	ed.NeedRedraw = true
+}
+
+func (ed const *Editor) wsSymPath(idx usize) const []byte {
+	fidx := ed.WsSymbols.FileIdx[idx]
+	if fidx == CurBufFileIdx || usize(fidx) >= ed.Files.Count {
+		return ed.PalOrigPath[:ed.PalOrigPathLen]
+	}
+	return ed.Files.Get(usize(fidx))
+}
+
+func pathBaseName(p const []byte) const []byte {
+	for i := len(p); i > 0; i-- {
+		if p[i-1] == '/' || p[i-1] == '\\' {
+			return p[i:]
+		}
+	}
+	return p
+}
+
+func dlPresetInfo(idx usize) (string, string, string) {
+	if idx == 0 {
+		return "impact   — Blast radius & affected tests of current fn", "?impact", "ProjectReach(RevCalls)"
+	}
+	if idx == 1 {
+		return "callers  — All transitive callers of current fn", "?callers", "RevCalls+"
+	}
+	if idx == 2 {
+		return "callees  — All transitive callees from current fn", "?callees", "Calls+"
+	}
+	if idx == 3 {
+		return "dead     — Unreachable functions (not from main/Test*)", "?dead", "AntiJoin(All,Reach)"
+	}
+	if idx == 4 {
+		return "hubs     — Highest blast-radius functions in project", "?hubs", "Rank(Impact)"
+	}
+	if idx == 5 {
+		return "cycles   — Circular file dependency clusters (SCC)", "?cycles", "SelfLoops(TC)"
+	}
+	return "cap Exec — Functions transitively reaching capability", "?cap Exec", "PropagateBits"
+}
+
+func (ed *Editor) resolveDatalogTargetFn(arg const []byte) (u16, bool) {
+	if !ed.Graph.Solved || ed.Graph.FnCount == 0 {
+		return 0, false
+	}
+	if len(arg) > 0 {
+		found := false
+		var bestID u16 = 0
+		var bestSc i32 = -2147483647
+		for i := usize(0); i < ed.Graph.FnCount; i++ {
+			nm := ed.WsSymbols.Name(usize(ed.Graph.SymIdx[i]))
+			if sc, ok := fuzzy.Score(arg, nm); ok && (!found || sc > bestSc) {
+				bestSc = sc
+				bestID = u16(i)
+				found = true
+			}
+		}
+		return bestID, found
+	}
+	// Default: function enclosing the original cursor when palette opened
+	origFileIdx := ed.curOrigFileIdx()
+	ed.syncLines()
+	origRow, _ := ed.Lines.OffsetToRowCol(ed.PalOrigCursor)
+	return ed.Graph.EnclosingFn(&ed.WsSymbols, origFileIdx, origRow)
+}
+
+func (ed const *Editor) curOrigFileIdx() u16 {
+	orig := ed.PalOrigPath[:ed.PalOrigPathLen]
+	if len(orig) == 0 {
+		return CurBufFileIdx
+	}
+	for i := usize(0); i < ed.Files.Count; i++ {
+		fp := ed.Files.Get(i)
+		if EndsWithPath(orig, fp) && EndsWithPath(fp, orig) {
+			return u16(i)
+		}
+	}
+	return CurBufFileIdx
+}
+
+func (ed *Editor) evalDatalogPalette(filter const []byte) {
+	ed.PalDLKind = DLQueryMenu
+	ed.PalDLCapBit = 0
+
+	// Split verb and optional argument
+	verb := filter
+	arg := filter[len(filter):]
+	if sp, ok := strings.IndexByte(filter, ' '); ok {
+		verb = filter[:sp]
+		arg = strings.TrimSpace(filter[sp+1:])
+	}
+
+	if strings.EqualFoldStr(verb, "impact") {
+		ed.PalDLKind = DLQueryImpact
+		ed.PalTotalAll = ed.Graph.FnCount
+		if tid, ok := ed.resolveDatalogTargetFn(arg); ok {
+			var callers datalog.Unary[MaxGraphFns, u16]
+			var tests datalog.Unary[MaxGraphFns, u16]
+			_, _ = ed.Graph.ComputeImpact(tid, &callers, &tests)
+			// Tests first (highest priority), then non-test transitive callers
+			ts := tests.Slice()
+			for i := usize(0); i < len(ts); i++ {
+				si := usize(ed.Graph.SymIdx[usize(ts[i])])
+				ed.PalTotalMatch++
+				fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(si), i32(20000-i))
+			}
+			cs := callers.Slice()
+			for i := usize(0); i < len(cs); i++ {
+				if tests.Has(cs[i]) {
+					continue
+				}
+				si := usize(ed.Graph.SymIdx[usize(cs[i])])
+				ed.PalTotalMatch++
+				fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(si), i32(10000-i))
+			}
+		}
+		return
+	}
+	if strings.EqualFoldStr(verb, "callers") {
+		ed.PalDLKind = DLQueryCallers
+		ed.PalTotalAll = ed.Graph.FnCount
+		if tid, ok := ed.resolveDatalogTargetFn(arg); ok {
+			var callers datalog.Unary[MaxGraphFns, u16]
+			var tests datalog.Unary[MaxGraphFns, u16]
+			_, _ = ed.Graph.ComputeImpact(tid, &callers, &tests)
+			cs := callers.Slice()
+			for i := usize(0); i < len(cs); i++ {
+				si := usize(ed.Graph.SymIdx[usize(cs[i])])
+				ed.PalTotalMatch++
+				fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(si), i32(10000-i))
+			}
+		}
+		return
+	}
+	if strings.EqualFoldStr(verb, "callees") {
+		ed.PalDLKind = DLQueryCallees
+		ed.PalTotalAll = ed.Graph.FnCount
+		if tid, ok := ed.resolveDatalogTargetFn(arg); ok {
+			var callees datalog.Unary[MaxGraphFns, u16]
+			_ = ed.Graph.ComputeCallees(tid, &callees)
+			cs := callees.Slice()
+			for i := usize(0); i < len(cs); i++ {
+				si := usize(ed.Graph.SymIdx[usize(cs[i])])
+				ed.PalTotalMatch++
+				fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(si), i32(10000-i))
+			}
+		}
+		return
+	}
+	if strings.EqualFoldStr(verb, "dead") {
+		ed.PalDLKind = DLQueryDead
+		ed.PalTotalAll = ed.Graph.FnCount
+		ds := ed.Graph.Dead.Slice()
+		for i := usize(0); i < len(ds); i++ {
+			si := usize(ed.Graph.SymIdx[usize(ds[i])])
+			nm := ed.WsSymbols.Name(si)
+			if len(arg) == 0 {
+				ed.PalTotalMatch++
+				fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(si), i32(10000-i))
+			} else if sc, ok := fuzzy.Score(arg, nm); ok {
+				ed.PalTotalMatch++
+				fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(si), sc)
+			}
+		}
+		return
+	}
+	if strings.EqualFoldStr(verb, "hubs") {
+		ed.PalDLKind = DLQueryHubs
+		ed.PalTotalAll = ed.Graph.FnCount
+		for i := usize(0); i < ed.Graph.FnCount; i++ {
+			var callers datalog.Unary[MaxGraphFns, u16]
+			var tests datalog.Unary[MaxGraphFns, u16]
+			nc, _ := ed.Graph.ComputeImpact(u16(i), &callers, &tests)
+			if nc > 0 {
+				si := usize(ed.Graph.SymIdx[i])
+				ed.PalTotalMatch++
+				fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(si), i32(nc))
+			}
+		}
+		return
+	}
+	if strings.EqualFoldStr(verb, "cycles") {
+		ed.PalDLKind = DLQueryCycles
+		ed.PalTotalAll = ed.Files.Count
+		cs := ed.Graph.CyclicFiles.Slice()
+		for i := usize(0); i < len(cs); i++ {
+			fidx := usize(cs[i])
+			if fidx < ed.Files.Count {
+				ed.PalTotalMatch++
+				fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(fidx), i32(1000-i))
+			}
+		}
+		return
+	}
+	if strings.EqualFoldStr(verb, "cap") || strings.EqualFoldStr(verb, "caps") {
+		ed.PalDLKind = DLQueryCap
+		ed.PalTotalAll = ed.Graph.FnCount
+		bit := ParseCapFlag(arg)
+		if bit == 0 && len(arg) == 0 {
+			// Default: show all functions reaching any OS capability
+			bit = CapStdio | CapFS | CapEnv | CapExec | CapNet | CapMem | CapDiv | CapUnsafe
+		}
+		ed.PalDLCapBit = bit
+		if bit != 0 {
+			for i := usize(0); i < ed.Graph.FnCount; i++ {
+				if (ed.Graph.TransCaps[i] & bit) != 0 {
+					si := usize(ed.Graph.SymIdx[i])
+					sc := i32(5000 - i)
+					if (ed.Graph.DirectCaps[i] & bit) != 0 {
+						sc = i32(15000 - i) // direct capability holders first
+					}
+					ed.PalTotalMatch++
+					fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(si), sc)
+				}
+			}
+		}
+		return
+	}
+
+	// Default: interactive Datalog preset menu filtered fuzzily by `filter`
+	ed.PalDLKind = DLQueryMenu
+	ed.PalTotalAll = 7
+	for i := usize(0); i < 7; i++ {
+		lbl, _, _ := dlPresetInfo(i)
+		if sc, ok := fuzzy.Score(filter, const []byte(lbl)); ok {
+			ed.PalTotalMatch++
+			fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(i), sc)
+		}
+	}
+}
+
+// RefreshPalette recomputes fuzzy-ranked matches for the current query & mode,
+// and live-previews the selected symbol when in `@` or `?` Datalog symbol mode.
+func (ed *Editor) RefreshPalette() {
+	mode, filter := ed.paletteModeAndFilter()
+	ed.PalMatchCount = 0
+	ed.PalTotalMatch = 0
+	ed.PalTotalAll = 0
+
+	if mode == render.PaletteModeCommands {
+		ed.PalTotalAll = PalCmdCount
+		for i := usize(0); i < PalCmdCount; i++ {
+			_, label, _ := palCmdInfo(i)
+			if sc, ok := fuzzy.Score(filter, const []byte(label)); ok {
+				ed.PalTotalMatch++
+				fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(i), sc)
+			}
+		}
+	} else if mode == render.PaletteModeSymbols {
+		ed.PalTotalAll = ed.WsSymbols.Count
+		for i := usize(0); i < ed.WsSymbols.Count; i++ {
+			nm := ed.WsSymbols.Name(i)
+			if sc, ok := fuzzy.Score(filter, nm); ok {
+				ed.PalTotalMatch++
+				fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(i), sc)
+			}
+		}
+	} else if mode == render.PaletteModeFiles {
+		ed.PalTotalAll = ed.Files.Count
+		for i := usize(0); i < ed.Files.Count; i++ {
+			fp := ed.Files.Get(i)
+			if sc, ok := fuzzy.ScorePath(filter, fp); ok {
+				ed.PalTotalMatch++
+				fuzzy.InsertTop(ed.PalMatches[:], &ed.PalMatchCount, u32(i), sc)
+			}
+		}
+	} else if mode == render.PaletteModeDatalog {
+		ed.evalDatalogPalette(filter)
+	}
+
+	if ed.PalMatchCount == 0 {
+		ed.PalSel = 0
+	} else if ed.PalSel >= ed.PalMatchCount {
+		ed.PalSel = 0
+	}
+
+	isSymPreview := mode == render.PaletteModeSymbols ||
+		(mode == render.PaletteModeDatalog && ed.PalDLKind != DLQueryMenu && ed.PalDLKind != DLQueryCycles)
+	if isSymPreview {
+		ed.previewSelectedPaletteSymbol()
+	} else if ed.PalPreviewed {
+		// Switched away from symbol preview: restore original file/cursor/scroll cleanly
+		ed.restorePaletteOrigin()
+	}
+	ed.NeedRedraw = true
+}
+
+func (ed *Editor) restorePaletteOrigin() {
+	ed.PalPreviewed = false
+	orig := ed.PalOrigPath[:ed.PalOrigPathLen]
+	cur := ed.FileName[:ed.FileNameLen]
+	sameOrig := ed.PalOrigPathLen == 0 || (EndsWithPath(orig, cur) && EndsWithPath(cur, orig))
+	if sameOrig {
+		c := ed.PalOrigCursor
+		if c > ed.Buf.Len() {
+			c = ed.Buf.Len()
+		}
+		ed.Cursor = c
+		ed.ScrollRow = ed.PalOrigScroll
+		ed.HasAnchor = false
+		ed.HasDesired = false
+		ed.EnsureVisible()
+	} else {
+		n := CopyClamp(ed.OpenPathBuf[:], orig)
+		ed.OpenPathLen = n
+		ed.OpenCursor = ed.PalOrigCursor
+		ed.OpenUseCursor = true
+		ed.OpenScrollRow = ed.PalOrigScroll
+		ed.OpenUseScroll = true
+		ed.OpenPreview = true
+		ed.WantOpenFile = true
+	}
+}
+
+// CenterCursorBelowPalette positions the previewed symbol in the visible text region
+// below the top-anchored Command Palette popup so it is never obscured.
+func (ed *Editor) CenterCursorBelowPalette() {
+	ed.syncLines()
+	if ed.ScreenRows < 3 {
+		return
+	}
+	textRows := ed.ScreenRows - 2
+	maxVis := render.MaxPaletteVisible
+	if textRows > 8 && textRows-6 < maxVis {
+		maxVis = textRows - 6
+	}
+	nVis := ed.PalMatchCount
+	if nVis > maxVis {
+		nVis = maxVis
+	}
+	if nVis == 0 {
+		nVis = 1
+	}
+	// Top row (2) + header + input + divider + nVis rows + footer = 5 + nVis
+	palBottom := usize(5) + nVis
+	if textRows <= 9 {
+		palBottom = usize(4) + nVis
+	}
+	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	total := ed.Lines.LineCount()
+	if textRows > palBottom+2 {
+		below := textRows - palBottom
+		targetScreenRow := palBottom + below/2
+		if row > targetScreenRow {
+			ed.ScrollRow = row - targetScreenRow
+		} else {
+			ed.ScrollRow = 0
+		}
+		if total > textRows {
+			maxScroll := total - textRows
+			if ed.ScrollRow > maxScroll {
+				ed.ScrollRow = maxScroll
+			}
+		} else {
+			ed.ScrollRow = 0
+		}
+	} else {
+		ed.CenterCursor()
+	}
+	ed.EnsureVisible()
+}
+
+func (ed *Editor) previewSelectedPaletteSymbol() {
+	if !ed.PalOpen || ed.PalMatchCount == 0 {
+		return
+	}
+	sel := ed.PalSel
+	if sel >= ed.PalMatchCount {
+		sel = ed.PalMatchCount - 1
+		ed.PalSel = sel
+	}
+	symIdx := usize(ed.PalMatches[sel].Index)
+	if symIdx >= ed.WsSymbols.Count {
+		return
+	}
+	symLine := usize(ed.WsSymbols.Line[symIdx])
+	symCol := usize(ed.WsSymbols.Col[symIdx])
+	symPath := ed.wsSymPath(symIdx)
+	cur := ed.FileName[:ed.FileNameLen]
+	sameCur := len(symPath) == 0 || (EndsWithPath(symPath, cur) && EndsWithPath(cur, symPath))
+	if sameCur {
+		ed.syncLines()
+		ls := ed.Lines.LineStart(symLine)
+		le := ed.Lines.LineEndST(&ed.Buf, symLine)
+		pos := ls + symCol
+		if pos > le {
+			pos = le
+		}
+		ed.Cursor = pos
+		ed.HasAnchor = false
+		ed.HasDesired = false
+		ed.PalPreviewed = true
+		ed.CenterCursorBelowPalette()
+	} else if ed.Buf.IsDirty() {
+		var sb [192]byte
+		sn := formatTo(sb[:], "Unsaved edits — save (Ctrl+S) to preview %s:%d", symPath, u64(symLine+1))
+		ed.SetStatus(sb[:sn])
+	} else {
+		ed.OpenPathLen = CopyClamp(ed.OpenPathBuf[:], symPath)
+		ed.OpenLine = symLine
+		ed.OpenCol = symCol
+		ed.OpenUseCursor = false
+		ed.OpenUseScroll = false
+		ed.OpenPreview = true
+		ed.WantOpenFile = true
+		ed.PalPreviewed = true
+	}
+}
+
+func (ed *Editor) cancelPalette() {
+	ed.PalOpen = false
+	if ed.PalPreviewed {
+		ed.restorePaletteOrigin()
+	}
+	ed.NeedRedraw = true
+}
+
+func (ed *Editor) confirmPalette() {
+	mode, filter := ed.paletteModeAndFilter()
+	if mode == render.PaletteModeLine {
+		ed.PalOpen = false
+		if ln, ok := strings.ParseUint(filter); ok && ln > 0 {
+			ed.pushJumpLocFrom(ed.FileName[:ed.FileNameLen], ed.PalOrigCursor)
+			ed.JumpToLine(usize(ln))
+			ed.SetStatusStr("Jumped to line")
+		} else {
+			ed.SetStatusStr("Invalid line number")
+		}
+		ed.NeedRedraw = true
+		return
+	}
+	if ed.PalMatchCount == 0 {
+		ed.cancelPalette()
+		return
+	}
+	sel := ed.PalSel
+	if sel >= ed.PalMatchCount {
+		sel = ed.PalMatchCount - 1
+	}
+	itemIdx := usize(ed.PalMatches[sel].Index)
+
+	if mode == render.PaletteModeCommands {
+		cmdID, _, _ := palCmdInfo(itemIdx)
+		if cmdID == PalCmdGotoSymbol {
+			ed.PalQuery[0] = '@'
+			ed.PalQueryLen = 1
+			ed.PalSel = 0
+			ed.RefreshPalette()
+			return
+		}
+		if cmdID == PalCmdOpenFile {
+			ed.PalQuery[0] = '#'
+			ed.PalQueryLen = 1
+			ed.PalSel = 0
+			ed.RefreshPalette()
+			return
+		}
+		if cmdID == PalCmdDatalog {
+			ed.PalQuery[0] = '?'
+			ed.PalQueryLen = 1
+			ed.PalSel = 0
+			ed.RefreshPalette()
+			return
+		}
+		ed.PalOpen = false
+		ed.executePaletteCommand(cmdID)
+		return
+	}
+
+	if mode == render.PaletteModeDatalog && ed.PalDLKind == DLQueryMenu {
+		_, preset, _ := dlPresetInfo(itemIdx)
+		ed.PalQueryLen = CopyClamp(ed.PalQuery[:], const []byte(preset))
+		ed.PalSel = 0
+		ed.RefreshPalette()
+		return
+	}
+
+	if mode == render.PaletteModeSymbols || (mode == render.PaletteModeDatalog && ed.PalDLKind != DLQueryCycles) {
+		ed.PalOpen = false
+		ed.PalPreviewed = false
+		if itemIdx < ed.WsSymbols.Count {
+			symName := ed.WsSymbols.Name(itemIdx)
+			symLine := usize(ed.WsSymbols.Line[itemIdx])
+			symCol := usize(ed.WsSymbols.Col[itemIdx])
+			symPath := ed.wsSymPath(itemIdx)
+			orig := ed.PalOrigPath[:ed.PalOrigPathLen]
+			cur := ed.FileName[:ed.FileNameLen]
+			sameCur := len(symPath) == 0 || (EndsWithPath(symPath, cur) && EndsWithPath(cur, symPath))
+			if sameCur {
+				ed.pushJumpLocFrom(orig, ed.PalOrigCursor)
+				ed.syncLines()
+				ls := ed.Lines.LineStart(symLine)
+				le := ed.Lines.LineEndST(&ed.Buf, symLine)
+				pos := ls + symCol
+				if pos > le {
+					pos = le
+				}
+				ed.Cursor = pos
+				ed.HasAnchor = false
+				ed.HasDesired = false
+				ed.CenterCursor()
+				if ed.PalOrigPathLen > 0 && !(EndsWithPath(orig, cur) && EndsWithPath(cur, orig)) {
+					ed.WantLspSyncFile = true
+				}
+				var sb [128]byte
+				sn := formatTo(sb[:], "Symbol %s (Ln %d) — Alt+Left back", symName, u64(symLine+1))
+				ed.SetStatus(sb[:sn])
+			} else if ed.Buf.IsDirty() {
+				var sb [192]byte
+				sn := formatTo(sb[:], "Save (Ctrl+S) first to open %s:%d", symPath, u64(symLine+1))
+				ed.SetStatus(sb[:sn])
+			} else {
+				ed.pushJumpLocFrom(orig, ed.PalOrigCursor)
+				ed.OpenPathLen = CopyClamp(ed.OpenPathBuf[:], symPath)
+				ed.OpenLine = symLine
+				ed.OpenCol = symCol
+				ed.OpenUseCursor = false
+				ed.OpenUseScroll = false
+				ed.OpenPreview = false
+				ed.WantOpenFile = true
+			}
+		}
+		ed.NeedRedraw = true
+		return
+	}
+
+	if mode == render.PaletteModeFiles || (mode == render.PaletteModeDatalog && ed.PalDLKind == DLQueryCycles) {
+		ed.PalOpen = false
+		if itemIdx < ed.Files.Count {
+			fp := ed.Files.Get(itemIdx)
+			if EndsWithPath(fp, ed.FileName[:ed.FileNameLen]) && EndsWithPath(ed.FileName[:ed.FileNameLen], fp) {
+				ed.SetStatusStr("Already open")
+			} else if ed.Buf.IsDirty() {
+				var sb [192]byte
+				sn := formatTo(sb[:], "Save (Ctrl+S) first to open %s", fp)
+				ed.SetStatus(sb[:sn])
+			} else {
+				ed.pushJumpLocFrom(ed.FileName[:ed.FileNameLen], ed.PalOrigCursor)
+				n := len(fp)
+				if n > MaxFileNameLen {
+					n = MaxFileNameLen
+				}
+				for i := usize(0); i < n; i++ {
+					ed.OpenPathBuf[i] = fp[i]
+				}
+				ed.OpenPathLen = n
+				ed.OpenLine = 0
+				ed.OpenCol = 0
+				ed.OpenUseCursor = false
+				ed.OpenUseScroll = false
+				ed.OpenPreview = false
+				ed.WantOpenFile = true
+			}
+		}
+		ed.NeedRedraw = true
+	}
+}
+
+func (ed *Editor) executePaletteCommand(cmdID u8) {
+	if cmdID == PalCmdSave {
+		if ed.guardReadOnly() {
+			return
+		}
+		if ed.FileNameLen == 0 {
+			ed.PromptMode = render.PromptSaveAs
+			ed.PromptLen = 0
+		} else {
+			ed.WantSave = true
+		}
+	} else if cmdID == PalCmdFind {
+		ed.PromptMode = render.PromptSearch
+		ed.SearchSaved = ed.Cursor
+		ed.PromptLen = 0
+		ed.updateLiveSearch(ed.Cursor, false)
+	} else if cmdID == PalCmdGotoLine {
+		ed.PromptMode = render.PromptGoto
+		ed.PromptLen = 0
+	} else if cmdID == PalCmdGotoDef {
+		if !ed.LspActive {
+			ed.SetStatusStr("LSP inactive (open a .fc file with finc installed)")
+		} else {
+			ed.syncLines()
+			r, c := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ed.DefLine = r
+			ed.DefCol = c
+			ed.WantDef = true
+		}
+	} else if cmdID == PalCmdFindRefs {
+		if !ed.LspActive {
+			ed.SetStatusStr("LSP inactive (open a .fc file with finc installed)")
+		} else {
+			ed.syncLines()
+			r, c := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ed.RefsLine = r
+			ed.RefsCol = c
+			ed.WantRefs = true
+		}
+	} else if cmdID == PalCmdHover {
+		ed.triggerHover()
+	} else if cmdID == PalCmdJumpBack {
+		ed.JumpBack()
+	} else if cmdID == PalCmdNextDiag {
+		ed.JumpDiagnostic(1)
+	} else if cmdID == PalCmdPrevDiag {
+		ed.JumpDiagnostic(-1)
+	} else if cmdID == PalCmdUndo {
+		if ed.guardReadOnly() {
+			return
+		}
+		if newCur, ok := ed.Buf.Undo(); ok {
+			ed.Cursor = newCur
+			ed.HasAnchor = false
+			ed.HasDesired = false
+			ed.SetStatusStr("Undo")
+			ed.ensureCursorInWindow()
+			ed.EnsureVisible()
+		} else {
+			ed.SetStatusStr("Nothing to undo")
+		}
+	} else if cmdID == PalCmdRedo {
+		if ed.guardReadOnly() {
+			return
+		}
+		if newCur, ok := ed.Buf.Redo(); ok {
+			ed.Cursor = newCur
+			ed.HasAnchor = false
+			ed.HasDesired = false
+			ed.SetStatusStr("Redo")
+			ed.ensureCursorInWindow()
+			ed.EnsureVisible()
+		} else {
+			ed.SetStatusStr("Nothing to redo")
+		}
+	} else if cmdID == PalCmdSelectAll {
+		ed.Anchor = 0
+		ed.Cursor = ed.Buf.Len()
+		ed.HasAnchor = ed.Cursor > 0
+		ed.HasDesired = false
+	} else if cmdID == PalCmdCopy {
+		if s, e, ok := ed.SelectionRange(); ok {
+			ed.copyToClipboard(s, e-s)
+			ed.SetStatusStr("Copied selection")
+		} else {
+			ed.syncLines()
+			row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+			ls := ed.Lines.LineStart(row)
+			le := ed.Lines.LineRawEndST(&ed.Buf, row)
+			ed.copyToClipboard(ls, le-ls)
+			ed.SetStatusStr("Copied line")
+		}
+	} else if cmdID == PalCmdCut {
+		if ed.guardReadOnly() {
+			return
+		}
+		if s, e, ok := ed.SelectionRange(); ok {
+			ed.copyToClipboard(s, e-s)
+			gid := ed.Buf.NextGroup()
+			_ = ed.deleteSelection(gid)
+			ed.SetStatusStr("Cut selection")
+			ed.EnsureVisible()
+		} else {
+			ed.deleteCurrentLine()
+			ed.SetStatusStr("Cut line")
+			ed.EnsureVisible()
+		}
+	} else if cmdID == PalCmdPaste {
+		if ed.guardReadOnly() {
+			return
+		}
+		ed.pasteFromClipboard()
+	} else if cmdID == PalCmdDupLine {
+		if ed.guardReadOnly() {
+			return
+		}
+		ed.duplicateLine()
+		ed.EnsureVisible()
+	} else if cmdID == PalCmdDelLine {
+		if ed.guardReadOnly() {
+			return
+		}
+		ed.deleteCurrentLine()
+		ed.EnsureVisible()
+	} else if cmdID == PalCmdQuit {
+		if ed.Buf.IsDirty() && !ed.QuitWarned {
+			ed.QuitWarned = true
+			ed.SetStatusStr("Unsaved changes! Press Ctrl+Q again to quit, or Ctrl+S to save.")
+		} else {
+			ed.WantQuit = true
+		}
+	}
+	ed.NeedRedraw = true
+}
+
+func (ed *Editor) handlePaletteEvent(ev input.Event) {
+	if ev.Kind == input.EvChar && ev.TextLen > 0 {
+		tl := usize(ev.TextLen)
+		if ed.PalQueryLen+tl <= MaxPalQueryLen {
+			for i := usize(0); i < tl; i++ {
+				ed.PalQuery[ed.PalQueryLen+i] = ev.Text[i]
+			}
+			ed.PalQueryLen += tl
+			ed.PalSel = 0
+			ed.RefreshPalette()
+		}
+		return
+	}
+	if ev.Kind != input.EvKey {
+		return
+	}
+	ctrl := (ev.Mods & input.ModCtrl) != 0
+	if ev.Key == input.KeyEsc || (ctrl && ev.Key == 'p') {
+		ed.cancelPalette()
+		return
+	}
+	if ev.Key == input.KeyEnter {
+		ed.confirmPalette()
+		return
+	}
+	if ev.Key == input.KeyBackspace {
+		if ed.PalQueryLen > 0 {
+			p := ed.PalQueryLen - 1
+			for step := usize(0); step < 3 && p > 0; step++ {
+				if !buffer.IsUTF8Cont(ed.PalQuery[p]) {
+					break
+				}
+				p--
+			}
+			ed.PalQueryLen = p
+			ed.PalSel = 0
+			ed.RefreshPalette()
+		}
+		return
+	}
+	if ev.Key == input.KeyUp || (ctrl && ev.Key == 'k') {
+		if ed.PalMatchCount > 0 {
+			if ed.PalSel > 0 {
+				ed.PalSel--
+			} else {
+				ed.PalSel = ed.PalMatchCount - 1
+			}
+			mode, _ := ed.paletteModeAndFilter()
+			if mode == render.PaletteModeSymbols || (mode == render.PaletteModeDatalog && ed.PalDLKind != DLQueryMenu && ed.PalDLKind != DLQueryCycles) {
+				ed.previewSelectedPaletteSymbol()
+			}
+		}
+		return
+	}
+	if ev.Key == input.KeyDown || (ctrl && ev.Key == 'n') || (ctrl && ev.Key == 'j') {
+		if ed.PalMatchCount > 0 {
+			if ed.PalSel+1 < ed.PalMatchCount {
+				ed.PalSel++
+			} else {
+				ed.PalSel = 0
+			}
+			mode, _ := ed.paletteModeAndFilter()
+			if mode == render.PaletteModeSymbols || (mode == render.PaletteModeDatalog && ed.PalDLKind != DLQueryMenu && ed.PalDLKind != DLQueryCycles) {
+				ed.previewSelectedPaletteSymbol()
+			}
+		}
+		return
+	}
+}
+
+func symKindToBadge(k u8) u8 {
+	if k == lsp.SymKindFunc {
+		return render.PalBadgeFunc
+	}
+	if k == lsp.SymKindMethod {
+		return render.PalBadgeMeth
+	}
+	if k == lsp.SymKindStruct {
+		return render.PalBadgeType
+	}
+	if k == lsp.SymKindEnum {
+		return render.PalBadgeEnum
+	}
+	if k == lsp.SymKindTrait {
+		return render.PalBadgeTrait
+	}
+	if k == lsp.SymKindConst {
+		return render.PalBadgeConst
+	}
+	if k == lsp.SymKindVar {
+		return render.PalBadgeVar
+	}
+	return render.PalBadgeFunc
+}
+
+func CopyClamp(dst []byte, src const []byte) usize {
+	n := len(src)
+	if n > len(dst) {
+		n = len(dst)
+	}
+	for i := usize(0); i < n; i++ {
+		dst[i] = src[i]
+	}
+	return n
+}
+
+func (ed *Editor) buildPaletteView(pv *render.PaletteView) {
+	mode, filter := ed.paletteModeAndFilter()
+	pv.Open = ed.PalOpen
+	pv.Mode = mode
+	pv.Query = ed.PalQuery[:ed.PalQueryLen]
+	pv.TotalMatch = ed.PalTotalMatch
+	pv.TotalAll = ed.PalTotalAll
+	pv.RowCount = 0
+	pv.SelInView = 0
+	if !ed.PalOpen || ed.PalMatchCount == 0 {
+		return
+	}
+	maxVis := render.MaxPaletteVisible
+	if ed.ScreenRows > 10 && ed.ScreenRows-8 < maxVis {
+		maxVis = ed.ScreenRows - 8
+	}
+	if maxVis == 0 {
+		maxVis = 1
+	}
+	nVis := ed.PalMatchCount
+	if nVis > maxVis {
+		nVis = maxVis
+	}
+	sel := ed.PalSel
+	if sel >= ed.PalMatchCount {
+		sel = ed.PalMatchCount - 1
+	}
+	first := usize(0)
+	if sel >= nVis {
+		first = sel + 1 - nVis
+	}
+	if first+nVis > ed.PalMatchCount {
+		first = ed.PalMatchCount - nVis
+	}
+	pv.SelInView = sel - first
+	pv.RowCount = nVis
+
+	var posBuf [render.MaxPaletteLabel]usize
+	for r := usize(0); r < nVis; r++ {
+		idx := usize(ed.PalMatches[first+r].Index)
+		row := &pv.Rows[r]
+		row.LabelLen = 0
+		row.DetailLen = 0
+		for k := usize(0); k < render.MaxPaletteLabel; k++ {
+			row.MatchMask[k] = 0
+		}
+		if mode == render.PaletteModeCommands {
+			_, lbl, key := palCmdInfo(idx)
+			row.Badge = render.PalBadgeCmd
+			row.LabelLen = CopyClamp(row.Label[:], const []byte(lbl))
+			row.DetailLen = CopyClamp(row.Detail[:], const []byte(key))
+		} else if mode == render.PaletteModeSymbols && idx < ed.WsSymbols.Count {
+			row.Badge = symKindToBadge(ed.WsSymbols.Kind[idx])
+			row.LabelLen = CopyClamp(row.Label[:], ed.WsSymbols.Name(idx))
+			sp := ed.wsSymPath(idx)
+			base := pathBaseName(sp)
+			if len(base) > 0 {
+				row.DetailLen = formatTo(row.Detail[:], "%s:%d", base, u64(ed.WsSymbols.Line[idx]+1))
+			} else {
+				row.DetailLen = formatTo(row.Detail[:], ":%d", u64(ed.WsSymbols.Line[idx]+1))
+			}
+		} else if mode == render.PaletteModeFiles && idx < ed.Files.Count {
+			fp := ed.Files.Get(idx)
+			row.Badge = render.PalBadgeFile
+			row.LabelLen = CopyClamp(row.Label[:], fp)
+		} else if mode == render.PaletteModeDatalog {
+			if ed.PalDLKind == DLQueryMenu {
+				lbl, _, rule := dlPresetInfo(idx)
+				row.Badge = render.PalBadgeQuery
+				row.LabelLen = CopyClamp(row.Label[:], const []byte(lbl))
+				row.DetailLen = CopyClamp(row.Detail[:], const []byte(rule))
+			} else if ed.PalDLKind == DLQueryCycles && idx < ed.Files.Count {
+				fp := ed.Files.Get(idx)
+				row.Badge = render.PalBadgeFile
+				row.LabelLen = CopyClamp(row.Label[:], fp)
+				row.DetailLen = CopyClamp(row.Detail[:], const []byte("cycle (SCC)"))
+			} else if idx < ed.WsSymbols.Count {
+				nm := ed.WsSymbols.Name(idx)
+				row.LabelLen = CopyClamp(row.Label[:], nm)
+				sp := ed.wsSymPath(idx)
+				base := pathBaseName(sp)
+				isTest := strings.HasPrefixStr(nm, "Test") || strings.HasPrefixStr(nm, "Prop")
+				if isTest {
+					row.Badge = render.PalBadgeTest
+				} else {
+					row.Badge = symKindToBadge(ed.WsSymbols.Kind[idx])
+				}
+				if ed.PalDLKind == DLQueryHubs {
+					sc := ed.PalMatches[first+r].Score
+					row.DetailLen = formatTo(row.Detail[:], "<-%dc %s:%d", u64(sc), base, u64(ed.WsSymbols.Line[idx]+1))
+				} else if ed.PalDLKind == DLQueryCap {
+					// Show direct vs transitive witness callee
+					if fnID, okF := ed.Graph.findFnAtLine(&ed.WsSymbols, ed.WsSymbols.FileIdx[idx], usize(ed.WsSymbols.Line[idx])); okF {
+						if wit, okW := ed.Graph.FindCapWitness(fnID, ed.PalDLCapBit); okW {
+							wnm := ed.WsSymbols.Name(usize(ed.Graph.SymIdx[usize(wit)]))
+							row.DetailLen = formatTo(row.Detail[:], "->%s %s:%d", wnm, base, u64(ed.WsSymbols.Line[idx]+1))
+						} else {
+							row.DetailLen = formatTo(row.Detail[:], "direct %s:%d", base, u64(ed.WsSymbols.Line[idx]+1))
+						}
+					} else {
+						row.DetailLen = formatTo(row.Detail[:], "%s:%d", base, u64(ed.WsSymbols.Line[idx]+1))
+					}
+				} else {
+					if len(base) > 0 {
+						row.DetailLen = formatTo(row.Detail[:], "%s:%d", base, u64(ed.WsSymbols.Line[idx]+1))
+					} else {
+						row.DetailLen = formatTo(row.Detail[:], ":%d", u64(ed.WsSymbols.Line[idx]+1))
+					}
+				}
+			}
+		}
+		hlFilter := filter
+		doHighlight := len(filter) > 0 && row.LabelLen > 0
+		if mode == render.PaletteModeDatalog {
+			if ed.PalDLKind == DLQueryMenu {
+				hlFilter = filter
+			} else if ed.PalDLKind == DLQueryDead {
+				if sp, okSp := strings.IndexByte(filter, ' '); okSp {
+					hlFilter = strings.TrimSpace(filter[sp+1:])
+					doHighlight = len(hlFilter) > 0 && row.LabelLen > 0
+				} else {
+					doHighlight = false
+				}
+			} else {
+				doHighlight = false
+			}
+		}
+		if doHighlight {
+			var nPos usize = 0
+			var ok bool = false
+			if mode == render.PaletteModeFiles {
+				_, nPos, ok = fuzzy.MatchPath(hlFilter, row.Label[:row.LabelLen], posBuf[:])
+			} else {
+				_, nPos, ok = fuzzy.Match(hlFilter, row.Label[:row.LabelLen], posBuf[:])
+			}
+			if ok {
+				for k := usize(0); k < nPos; k++ {
+					p := posBuf[k]
+					if p < row.LabelLen {
+						row.MatchMask[p] = 1
+					}
+				}
+			}
+		}
+	}
+}

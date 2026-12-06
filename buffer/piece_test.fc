@@ -1,0 +1,181 @@
+package buffer
+
+import (
+	"std/testing"
+)
+
+func ptEquals(pt *PieceTable, want string) bool {
+	w := const []byte(want)
+	if pt.Len() != len(w) {
+		return false
+	}
+	for i := usize(0); i < len(w); i++ {
+		if pt.ByteAt(i) != w[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestPieceTableInsertDeleteCoalesceAndUndoRedo(t *testing.T) {
+	var pages [PageCacheBytes]byte
+	var add [4096]byte
+	var pieces [256]Piece
+	var ops [128]PieceUndoOp
+	var pool [512]Piece
+
+	pt := NewPieceTable(pages[:], add[:], pieces[:])
+	hist := NewPieceHistory(ops[:], pool[:])
+
+	t.Assert(pt.Load(const []byte("Hello World!")), "Load initial text")
+	t.Assert(ptEquals(&pt, "Hello World!"), "initial content matches")
+	t.AssertEqUint(u64(pt.PieceCount()), 1, "1 orig piece")
+
+	// Insert in the middle with coalesced typing
+	for i := usize(0); i < 4; i++ {
+		var ch [1]byte
+		ch[0] = byte('A' + i)
+		pos := 6 + i
+		aoff, ok := pt.InsertAt(pos, ch[:])
+		t.Assert(ok, "InsertAt succeeded")
+		hist.RecordInsert(pos, aoff, ch[:], pos, pos+1, 0, true)
+	}
+	t.Assert(ptEquals(&pt, "Hello ABCDWorld!"), "coalesced mid-file insert")
+	t.AssertEqUint(u64(pt.PieceCount()), 3, "typing coalesced into single add piece (origLeft + add + origRight)")
+	t.AssertEqUint(u64(hist.UndoDepth()), 1, "4 contiguous chars coalesced into 1 undo op")
+
+	// Delete across piece boundaries ("lo ABC")
+	gid := hist.NextGroup()
+	hist.RecordDelete(&pt, 3, 6, 9, 3, gid)
+	_ = pt.Delete(3, 6)
+	t.Assert(ptEquals(&pt, "HelDWorld!"), "cross-piece delete")
+
+	// Undo delete -> restores "Hello ABCDWorld!"
+	cur, okU := hist.Undo(&pt)
+	t.Assert(okU, "Undo delete succeeded")
+	t.AssertEqUint(u64(cur), 9, "cursor restored")
+	t.Assert(ptEquals(&pt, "Hello ABCDWorld!"), "after undo delete")
+
+	// Undo coalesced insert -> restores "Hello World!"
+	cur2, okU2 := hist.Undo(&pt)
+	t.Assert(okU2, "Undo insert succeeded")
+	t.AssertEqUint(u64(cur2), 6, "cursor restored to 6")
+	t.Assert(ptEquals(&pt, "Hello World!"), "after undo insert")
+	t.Assert(!hist.IsDirty(), "back to saved state")
+
+	// Redo insert + Redo delete
+	_, okR1 := hist.Redo(&pt)
+	t.Assert(okR1, "Redo insert")
+	t.Assert(ptEquals(&pt, "Hello ABCDWorld!"), "after redo insert")
+	_, okR2 := hist.Redo(&pt)
+	t.Assert(okR2, "Redo delete")
+	t.Assert(ptEquals(&pt, "HelDWorld!"), "after redo delete")
+}
+
+func TestPieceTableDiskBackedLRUPageCacheAndWindowedEdit(t *testing.T) {
+	var pages [PageCacheBytes]byte
+	var add [4096]byte
+	var pieces [256]Piece
+	var ops [64]PieceUndoOp
+	var pool [256]Piece
+
+	pt := NewPieceTable(pages[:], add[:], pieces[:])
+	hist := NewPieceHistory(ops[:], pool[:])
+
+	// Simulate a 10 MiB file on disk (0 bytes copied!)
+	const simSize u64 = 10 * 1024 * 1024
+	pt.OpenDisk(simSize)
+	t.Assert(pt.DiskBacked(), "disk-backed mode active")
+	t.AssertEqUint(pt.Len64(), simSize, "exact 10 MiB document length")
+
+	// Collect missing pages around byte 5 MiB
+	var missing [16]u64
+	mid := u64(5 * 1024 * 1024)
+	nMiss := pt.CollectMissingOrigPages(mid, mid+32768, missing[:])
+	t.AssertEqUint(u64(nMiss), 2, "needs exactly 2 x 16 KiB pages for 32 KiB span")
+
+	// Populate those 2 pages into LRU PageCache
+	for i := usize(0); i < nMiss; i++ {
+		pg := missing[i]
+		slot, buf := pt.AllocPageSlot(pg)
+		for k := usize(0); k < len(buf); k++ {
+			buf[k] = byte('a' + ((pg + u64(k)) % 26))
+		}
+		pt.CommitPageSlot(slot, pg, len(buf))
+	}
+	t.AssertEqUint(u64(pt.CollectMissingOrigPages(mid, mid+32768, missing[:])), 0, "pages now cached")
+
+	// Edit at byte 5 MiB inside the 10 MiB file!
+	aoff, ok := pt.InsertAt(usize(mid+10), const []byte("[EDITED_AT_5MB]"))
+	t.Assert(ok, "insert at 5 MiB succeeded")
+	hist.RecordInsert(usize(mid+10), aoff, const []byte("[EDITED_AT_5MB]"), usize(mid+10), usize(mid+25), 0, false)
+	t.AssertEqUint(pt.Len64(), simSize+15, "document length grew by 15 bytes")
+
+	var out [15]byte
+	_ = pt.CopyRange64(mid+10, 15, out[:])
+	t.Assert(string(out[:]) == "[EDITED_AT_5MB]", "CopyRange64 reads edited text at 5 MiB")
+
+	// Delete 1 MiB in O(1) and undo in O(1) with 1 piece descriptor!
+	hist.RecordDelete(&pt, usize(mid+25), 1024*1024, usize(mid+25), usize(mid+25), 0)
+	delN := pt.Delete(usize(mid+25), 1024*1024)
+	t.AssertEqUint(u64(delN), 1024*1024, "deleted 1 MiB instantaneously")
+	t.AssertEqUint(pt.Len64(), simSize+15-1024*1024, "length shrunk by 1 MiB")
+
+	_, okU := hist.Undo(&pt)
+	t.Assert(okU, "O(1) undo restored 1 MiB")
+	t.AssertEqUint(pt.Len64(), simSize+15, "1 MiB fully restored")
+}
+
+func PropPieceTableMatchesReferenceModel(t *testing.T, gen *testing.Gen) {
+	var pages [4096]byte
+	var add [4096]byte
+	var pieces [256]Piece
+	pt := NewPieceTable(pages[:], add[:], pieces[:])
+
+	var ref [2048]byte
+	refLen := usize(0)
+
+	for step := usize(0); step < 48; step++ {
+		op := gen.U8() % 3
+		if op == 0 || op == 1 {
+			if refLen+4 >= len(ref) {
+				continue
+			}
+			pos := usize(0)
+			if refLen > 0 {
+				pos = usize(gen.U64() % u64(refLen+1))
+			}
+			n := usize(1 + (gen.U8() % 4))
+			var chunk [4]byte
+			for k := usize(0); k < n; k++ {
+				chunk[k] = byte('a' + (gen.U8() % 26))
+			}
+			ok := pt.Insert(pos, chunk[:n])
+			t.Assert(ok, "PieceTable.Insert succeeded")
+			for k := refLen; k > pos; k-- {
+				ref[k+n-1] = ref[k-1]
+			}
+			for k := usize(0); k < n; k++ {
+				ref[pos+k] = chunk[k]
+			}
+			refLen += n
+		} else if refLen > 0 {
+			pos := usize(gen.U64() % u64(refLen))
+			maxDel := refLen - pos
+			cnt := usize(1 + (gen.U8() % 5))
+			if cnt > maxDel {
+				cnt = maxDel
+			}
+			gotDel := pt.Delete(pos, cnt)
+			t.AssertEqUint(u64(gotDel), u64(cnt), "PieceTable.Delete count")
+			for k := pos; k+cnt < refLen; k++ {
+				ref[k] = ref[k+cnt]
+			}
+			refLen -= cnt
+		}
+		t.AssertEqUint(u64(pt.Len()), u64(refLen), "PieceTable length matches model")
+		for i := usize(0); i < refLen; i++ {
+			t.AssertEqUint(u64(pt.ByteAt(i)), u64(ref[i]), "PieceTable byte matches model")
+		}
+	}
+}

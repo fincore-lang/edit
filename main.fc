@@ -4,11 +4,13 @@
 //   edit [file[:line]]
 //   edit --version
 //   edit --help
-package main with Stdio, Env, Mem, Syscall, Div, Unsafe
+package main with Stdio, FS, Env, Exec, Mem, Div
 
 import (
-	"std/arena"
+	"std/strings"
+	"std/wal"
 	"github.com/fincore-lang/edit/buffer"
+	"github.com/fincore-lang/edit/core"
 	"github.com/fincore-lang/edit/input"
 	"github.com/fincore-lang/edit/lsp"
 	"github.com/fincore-lang/edit/render"
@@ -17,29 +19,8 @@ import (
 )
 
 const (
-	EditVersion = "0.2.3"
-
-	SlabSizeBytes    usize = 16 * 1024 * 1024 // 16 MiB demand-paged virtual slab
-	TextBufBytes     usize = 8 * 1024 * 1024  // 8 MiB Gap Buffer
-	UndoPayloadBytes usize = 4 * 1024 * 1024  // 4 MiB Undo/Redo byte log
-	ClipBufBytes     usize = 1 * 1024 * 1024  // 1 MiB Clipboard
-	FrameBufBytes    usize = 512 * 1024       // 512 KiB single-write ANSI frame
-	LspScratchBytes  usize = 256 * 1024       // 256 KiB LSP JSON-RPC encode buffer
-	MaxLineCount     usize = 131072           // 131K indexed lines
+	EditVersion = "0.3.0"
 )
-
-func strEqBytes(a const []byte, lit string) bool {
-	b := const []byte(lit)
-	if len(a) != len(b) {
-		return false
-	}
-	for i := usize(0); i < len(a); i++ {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
 
 // parseFileArg splits "path/to/file.fc:42" into (path, lineNumber).
 func parseFileArg(arg const []byte) (const []byte, usize) {
@@ -54,58 +35,375 @@ func parseFileArg(arg const []byte) (const []byte, usize) {
 	if !found || colon == 0 || colon+1 >= len(arg) {
 		return arg, 0
 	}
-	if ln, ok := parseUintSlice(arg[colon+1:]); ok && ln > 0 {
-		return arg[:colon], ln
+	if ln, ok := strings.ParseUint(arg[colon+1:]); ok && ln > 0 {
+		return arg[:colon], usize(ln)
 	}
 	return arg, 0
 }
 
+func formatHumanSize(dst []byte, sz u64) usize {
+	if sz >= 1024*1024*1024 {
+		gb10 := (sz * 10) / (1024 * 1024 * 1024)
+		return formatTo(dst, "%d.%d GB", gb10/10, gb10%10)
+	}
+	if sz >= 1024*1024 {
+		mb10 := (sz * 10) / (1024 * 1024)
+		return formatTo(dst, "%d.%d MB", mb10/10, mb10%10)
+	}
+	return formatTo(dst, "%d KB", sz/1024)
+}
+
+func walPathFor(ed const *core.Editor, dst []byte) usize {
+	if ed.FileNameLen > 0 && ed.FileNameLen+14 <= len(dst) {
+		return formatTo(dst, "%s.fincore.wal", ed.FileName[:ed.FileNameLen])
+	}
+	return core.CopyClamp(dst, const []byte("/tmp/finc_edit_unsaved.wal"))
+}
+
+// flushWalIfNeeded delegates Layer-1 -> Layer-2 spill to `std/wal.Flush`.
+func flushWalIfNeeded(fs FS, ed *core.Editor) bool {
+	if !ed.Buf.WantWalFlush() {
+		return true
+	}
+	var wpBuf [512]byte
+	wn := walPathFor(ed, wpBuf[:])
+	if !wal.Flush(fs, wpBuf[:wn], &ed.Buf.Wal, &ed.Buf.Cache) {
+		ed.SetStatusStr("WAL flush failed (disk full or read-only dir)")
+		ed.NeedRedraw = true
+		return false
+	}
+	return true
+}
+
+// prefetchOrigPages delegates 2-source (Orig + WAL) demand paging to `std/wal.FetchPages`.
+func prefetchOrigPages(fs FS, ed *core.Editor, docStart u64, docEnd u64) bool {
+	if (!ed.Buf.DiskBacked() && !ed.Buf.WalActive()) || docStart >= docEnd {
+		return true
+	}
+	var missing [buffer.SumMaxCacheSlots]u64
+	nMiss := ed.Buf.CollectMissingPages(docStart, docEnd, missing[:])
+	if nMiss == 0 {
+		return true
+	}
+	var wpBuf [512]byte
+	wn := walPathFor(ed, wpBuf[:])
+	return wal.FetchPages(fs, ed.FileName[:ed.FileNameLen], wpBuf[:wn], &ed.Buf.Cache, missing[:nMiss])
+}
+
+// loadLargeWindow slides the active 128 KiB line-indexed viewport window across a disk-backed
+// Persistent SumTree by prefetching only missing 16 KiB pages (Orig + WAL) via safe `FS.ReadFileAt`.
+// Preserves ALL unsaved SumTree edits, O(1) Undo/Redo history, and zero-copy Clipboard!
+func loadLargeWindow(fs FS, ed *core.Editor, targetOff u64, cursorDocOff u64) bool {
+	if ed.FileNameLen == 0 && !ed.Buf.WalActive() {
+		return false
+	}
+	tot := ed.Buf.Len64()
+	off := targetOff
+	if tot > core.LargeWindowBytes && off+core.LargeWindowBytes > tot {
+		off = tot - core.LargeWindowBytes
+	} else if tot <= core.LargeWindowBytes {
+		off = 0
+	}
+	winEnd := off + core.LargeWindowBytes
+	if winEnd > tot {
+		winEnd = tot
+	}
+	if !prefetchOrigPages(fs, ed, off, winEnd) {
+		ed.SetStatusStr("Failed to read file pages")
+		ed.NeedRedraw = true
+		return false
+	}
+	// Align window start to the next newline when not at byte 0 (unless cursor lies in leading fragment)
+	actualOff := off
+	if off > 0 && winEnd > off+1 {
+		limit := u64(4096)
+		if off+limit > winEnd {
+			limit = winEnd - off
+		}
+		for i := u64(0); i < limit; i++ {
+			if ed.Buf.ByteAt64(off+i) == '\n' {
+				if cursorDocOff >= off+i+1 || cursorDocOff < off {
+					actualOff = off + i + 1
+				}
+				break
+			}
+		}
+	}
+	alignedEnd := actualOff + core.LargeWindowBytes
+	if alignedEnd > tot {
+		alignedEnd = tot
+	}
+	_ = prefetchOrigPages(fs, ed, actualOff, alignedEnd)
+
+	ed.WindowOff = actualOff
+	ed.FileTotalSize = tot
+	ed.Lines.SyncSTWindow(&ed.Buf, usize(actualOff), usize(core.LargeWindowBytes))
+	ed.HasAnchor = false
+	ed.HasDesired = false
+	ed.ScrollCol = 0
+
+	cur := cursorDocOff
+	if cur < actualOff {
+		cur = actualOff
+	}
+	if cur > alignedEnd {
+		cur = alignedEnd
+	}
+	ed.Cursor = usize(cur)
+	ed.CenterCursor()
+
+	var szBuf [24]byte
+	szn := formatHumanSize(szBuf[:], tot)
+	pct := u64(0)
+	if tot > 0 {
+		pct = (cur * 100) / tot
+	}
+	var msg [160]byte
+	mn := formatTo(msg[:], "SumTree (%s) [%d%%] — full edit, O(1) ^Z/^Y, 0-copy ^C/^V, ^S atomic save", szBuf[:szn], pct)
+	ed.SetStatus(msg[:mn])
+	ed.NeedRedraw = true
+	return true
+}
+
+func foldASCII(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + 32
+	}
+	return c
+}
+
+// searchLargeFileForward streams through a disk-backed file in 256 KiB chunks (0 heap allocs)
+// to locate the next case-insensitive occurrence of `ed.PromptBuf`, then slides the SumTree window there.
+func searchLargeFileForward(fs FS, ed *core.Editor, scratch []byte) {
+	ed.WantLargeSearch = false
+	if !ed.LargeMode || ed.FileNameLen == 0 || ed.PromptLen == 0 || len(scratch) < 512 {
+		return
+	}
+	q := ed.PromptBuf[:ed.PromptLen]
+	qLen := len(q)
+	if qLen > 128 {
+		qLen = 128
+	}
+	tot := ed.Buf.Len64()
+	curOff := u64(ed.Cursor) + 1
+	if curOff >= tot {
+		ed.SetStatusStr("No more matches (reached EOF)")
+		ed.NeedRedraw = true
+		return
+	}
+	pathStr := string(ed.FileName[:ed.FileNameLen])
+	q0 := foldASCII(q[0])
+	cleanDisk := !ed.Buf.IsDirty() && !ed.Buf.WalActive()
+	// Bounded up to 4096 chunks (~1 GiB per search press) to stay 100% Layer-2 Total
+	for chunk := usize(0); chunk < 4096 && curOff < tot; chunk++ {
+		var nRead usize = 0
+		if cleanDisk {
+			nr, err := fs.ReadFileAt(pathStr, curOff, scratch)
+			if err != nil || nr < qLen {
+				break
+			}
+			nRead = nr
+		} else {
+			cEnd := curOff + u64(buffer.SumPageSize*4)
+			if cEnd > tot {
+				cEnd = tot
+			}
+			if !prefetchOrigPages(fs, ed, curOff, cEnd) {
+				break
+			}
+			want := usize(cEnd - curOff)
+			if want > len(scratch) {
+				want = len(scratch)
+			}
+			nRead = ed.Buf.CopyRange64(curOff, want, scratch[:want])
+			if nRead < qLen {
+				break
+			}
+		}
+		lim := nRead - qLen + 1
+		for i := usize(0); i < lim; i++ {
+			if foldASCII(scratch[i]) == q0 {
+				ok := true
+				for j := usize(1); j < qLen; j++ {
+					if foldASCII(scratch[i+j]) != foldASCII(q[j]) {
+						ok = false
+						break
+					}
+				}
+				if ok {
+					matchOff := curOff + u64(i)
+					var winOff u64 = 0
+					if matchOff > core.LargeWindowBytes/4 {
+						winOff = matchOff - core.LargeWindowBytes/4
+					}
+					if loadLargeWindow(fs, ed, winOff, matchOff) {
+						totM, idxM := ed.Buf.CountMatchesInRange(q[:qLen], ed.Cursor, ed.Lines.BaseOff(), ed.Lines.WinEnd(), false)
+						ed.SearchTotal = totM
+						ed.SearchIdx = idxM
+						pct := u64(0)
+						if tot > 0 {
+							pct = (matchOff * 100) / tot
+						}
+						var msg [128]byte
+						mn := formatTo(msg[:], "Found match at %d%% (offset %d)", pct, matchOff)
+						ed.SetStatus(msg[:mn])
+					}
+					return
+				}
+			}
+		}
+		if cleanDisk && nRead < len(scratch) {
+			break
+		}
+		step := nRead
+		if step > qLen {
+			step = nRead - (qLen - 1)
+		}
+		curOff += u64(step)
+	}
+	ed.SetStatusStr("No more matches (reached EOF)")
+	ed.NeedRedraw = true
+}
+
+// openInitialFile loads the CLI target file safely into the Persistent SumTree:
+//   - <= ActiveCacheBytes (256-512 KiB): full resident Layer-1 RAM (0 disk reads, 0 .wal files)
+//   - >  ActiveCacheBytes: instant disk-backed Persistent SumTree + 2-source LRU PageCache (fully editable!)
+func openInitialFile(fs FS, ed *core.Editor, path const []byte, startLine usize, pageData []byte) {
+	sz, err := fs.FileSize(string(path))
+	if err == ErrNotFound {
+		ed.SetFileName(path)
+		ed.ReadOnly = false
+		ed.LargeMode = false
+		ed.FileTotalSize = 0
+		ed.WindowOff = 0
+		ed.SetStatusStr("New file")
+		return
+	}
+	if err != nil {
+		ed.FileNameLen = 0
+		ed.ReadOnly = false
+		ed.LargeMode = false
+		ed.SetStatusStr("Open failed (cannot read path)")
+		return
+	}
+	resCap := ed.Buf.ActiveCacheBytes()
+	if resCap > len(pageData) {
+		resCap = len(pageData)
+	}
+	if sz > u64(resCap) {
+		ed.SetFileName(path)
+		ed.LargeMode = true
+		ed.ReadOnly = false
+		ed.FileTotalSize = sz
+		ed.WindowOff = 0
+		_ = ed.Buf.OpenDisk(sz)
+		_ = loadLargeWindow(fs, ed, 0, 0)
+		return
+	}
+	nRead, rErr := term.ReadFile(fs, path, pageData[:resCap])
+	if rErr != nil {
+		ed.FileNameLen = 0
+		ed.ReadOnly = false
+		ed.LargeMode = false
+		ed.SetStatusStr("Open failed")
+		return
+	}
+	ed.SetFileName(path)
+	ed.LargeMode = false
+	ed.ReadOnly = false
+	ed.FileTotalSize = u64(nRead)
+	ed.WindowOff = 0
+	_ = ed.Buf.AdoptOrigPrefix(nRead)
+	ed.Lines.SyncST(&ed.Buf)
+	if startLine > 0 {
+		ed.JumpToLine(startLine)
+	}
+	var msg [128]byte
+	mn := formatTo(msg[:], "Opened %d lines (%d bytes)", u64(ed.Lines.LineCount()), u64(ed.Buf.Len()))
+	ed.SetStatus(msg[:mn])
+}
+
+func lspDocBytes(ed *core.Editor, dst []byte) const []byte {
+	n := ed.Buf.CopyRange(0, ed.Buf.Len(), dst)
+	return dst[:n]
+}
+
 func openTargetFile(
-	ed *Editor,
+	ed *core.Editor,
 	lspCli *lsp.Client,
-	sys Syscall,
-	textBacking []byte,
+	fs FS,
+	env Env,
+	pageData []byte,
+	docScratch []byte,
 	lspScratch []byte,
 	lspOut []byte,
-) with Div, Unsafe {
+) {
+	isPreview := ed.OpenPreview
+	useScroll := ed.OpenUseScroll
+	savedScroll := ed.OpenScrollRow
 	ed.WantOpenFile = false
+	ed.OpenPreview = false
+	ed.OpenUseScroll = false
 	if ed.OpenPathLen == 0 {
 		return
 	}
-	var targetPath [MaxFileNameLen]byte
+	var targetPath [core.MaxFileNameLen]byte
 	tLen := ed.OpenPathLen
 	for i := usize(0); i < tLen; i++ {
 		targetPath[i] = ed.OpenPathBuf[i]
 	}
-	// Read into lspScratch first (or directly into textBacking only if file exists & fits!)
-	// Check readability without corrupting current buffer if target is an embedded std/* path.
-	nRead, errno := term.ReadFile(sys, targetPath[:tLen], lspScratch)
-	if errno != 0 {
-		if ed.JumpDepth > 0 {
+
+	// Probe file size first via safe FS.FileSize without touching current buffer!
+	sz, szErr := fs.FileSize(string(targetPath[:tLen]))
+	if szErr != nil {
+		if !isPreview && ed.JumpDepth > 0 {
 			ed.JumpDepth--
 		}
 		var msg [192]byte
-		mn := formatTo(msg[:], "Definition (external/std): %s:%d:%d", targetPath[:tLen], u64(ed.OpenLine+1), u64(ed.OpenCol+1))
+		mn := formatTo(msg[:], "External/unreadable: %s:%d:%d", targetPath[:tLen], u64(ed.OpenLine+1), u64(ed.OpenCol+1))
 		ed.SetStatus(msg[:mn])
 		ed.NeedRedraw = true
 		return
 	}
-	if nRead < len(lspScratch) {
-		_ = ed.Buf.Load(lspScratch[:nRead])
-	} else {
-		// Larger than 256 KiB: read full file directly into textBacking
-		nFull, err2 := term.ReadFile(sys, targetPath[:tLen], textBacking)
-		if err2 != 0 {
-			if ed.JumpDepth > 0 {
-				ed.JumpDepth--
-			}
-			ed.SetStatusStr("Failed to read target file")
-			ed.NeedRedraw = true
-			return
-		}
-		ed.Buf.AdoptPrefix(nFull)
+
+	resCap := ed.Buf.ActiveCacheBytes()
+	if resCap > len(pageData) {
+		resCap = len(pageData)
 	}
-	ed.Hist.Reset()
+	if resCap > len(lspScratch) {
+		resCap = len(lspScratch)
+	}
+	// Disk-backed Persistent SumTree mode (> Layer-1 L2 limit): instant open, fully editable!
+	if sz > u64(resCap) {
+		ed.Diags.Count = 0
+		ed.Diags.ErrCount = 0
+		ed.Diags.WrnCount = 0
+		ed.HoverLen = 0
+		ed.SetFileName(targetPath[:tLen])
+		ed.LargeMode = true
+		ed.ReadOnly = false
+		ed.FileTotalSize = sz
+		ed.WindowOff = 0
+		_ = ed.Buf.OpenDisk(sz)
+		ed.RefreshDatalogMetrics()
+		_ = loadLargeWindow(fs, ed, 0, 0)
+		return
+	}
+
+	nRead, err := term.ReadFile(fs, targetPath[:tLen], lspScratch)
+	if err != nil {
+		if !isPreview && ed.JumpDepth > 0 {
+			ed.JumpDepth--
+		}
+		ed.SetStatusStr("Failed to read target file")
+		ed.NeedRedraw = true
+		return
+	}
+	_ = ed.Buf.Load(lspScratch[:nRead])
+	ed.LargeMode = false
+	ed.ReadOnly = false
+	ed.FileTotalSize = u64(ed.Buf.Len())
+	ed.WindowOff = 0
 	ed.Diags.Count = 0
 	ed.Diags.ErrCount = 0
 	ed.Diags.WrnCount = 0
@@ -115,7 +413,7 @@ func openTargetFile(
 	ed.HasAnchor = false
 	ed.HasDesired = false
 	ed.SetFileName(targetPath[:tLen])
-	ed.Lines.Sync(&ed.Buf)
+	ed.Lines.SyncST(&ed.Buf)
 
 	if ed.OpenUseCursor {
 		cur := ed.OpenCursor
@@ -125,29 +423,44 @@ func openTargetFile(
 		ed.Cursor = cur
 	} else {
 		ls := ed.Lines.LineStart(ed.OpenLine)
-		le := ed.Lines.LineEnd(&ed.Buf, ed.OpenLine)
+		le := ed.Lines.LineEndST(&ed.Buf, ed.OpenLine)
 		pos := ls + ed.OpenCol
 		if pos > le {
 			pos = le
 		}
 		ed.Cursor = pos
 	}
-	ed.EnsureVisible()
-
-	if lspCli.Active && ed.Lang == syntax.LangFinCore {
-		ed.LspSyncVer = ed.Buf.Version()
-		lspCli.SwitchFile(sys, ed.FileName[:ed.FileNameLen], ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
+	if useScroll {
+		ed.ScrollRow = savedScroll
+		ed.EnsureVisible()
+	} else if isPreview && ed.PalOpen {
+		ed.CenterCursorBelowPalette()
+	} else if isPreview && ed.RefsOpen {
+		ed.CenterCursorAboveRefs()
+	} else {
+		ed.CenterCursor()
 	}
-	var msg [192]byte
-	row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
-	mn := formatTo(msg[:], "Opened %s:%d (Alt+Left / Ctrl+O back)", ed.FileName[:ed.FileNameLen], u64(row+1))
-	ed.SetStatus(msg[:mn])
+
+	if !isPreview {
+		if lspCli.Active && ed.Lang == syntax.LangFinCore {
+			ed.LspSyncVer = ed.Buf.Version()
+			doc := lspDocBytes(ed, docScratch)
+			lspCli.SwitchFile(env, ed.FileName[:ed.FileNameLen], doc, doc[:0], lspScratch, lspOut)
+		}
+		var msg [192]byte
+		row, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+		mn := formatTo(msg[:], "Opened %s:%d (Alt+Left / Ctrl+O back)", ed.FileName[:ed.FileNameLen], u64(row+1))
+		ed.SetStatus(msg[:mn])
+	} else if !ed.RefsOpen && !ed.PalOpen {
+		ed.LspSyncVer = ed.Buf.Version()
+	}
+	ed.RefreshDatalogMetrics()
 	ed.NeedRedraw = true
 }
 
 // loadOmarchyTheme reads Omarchy's active `colors.toml` (trying ~/.local/state first,
 // then ~/.config as fallback) and updates `dst` only when its content hash changes.
-func loadOmarchyTheme(sys Syscall, env Env, dst *render.Theme, lastHash *u64) bool with Div, Unsafe {
+func loadOmarchyTheme(fs FS, env Env, dst *render.Theme, lastHash *u64) bool {
 	homeStr, ok := env.GetEnv("HOME")
 	if !ok {
 		return false
@@ -159,11 +472,11 @@ func loadOmarchyTheme(sys Syscall, env Env, dst *render.Theme, lastHash *u64) bo
 	var pathBuf [512]byte
 	var raw [4096]byte
 	pn := formatTo(pathBuf[:], "%s/.local/state/omarchy/current/theme/colors.toml", home)
-	nRead, errno := term.ReadFile(sys, pathBuf[:pn], raw[:])
-	if errno != 0 || nRead == 0 {
+	nRead, err := term.ReadFile(fs, pathBuf[:pn], raw[:])
+	if err != nil || nRead == 0 {
 		pn = formatTo(pathBuf[:], "%s/.config/omarchy/current/theme/colors.toml", home)
-		nRead, errno = term.ReadFile(sys, pathBuf[:pn], raw[:])
-		if errno != 0 || nRead == 0 {
+		nRead, err = term.ReadFile(fs, pathBuf[:pn], raw[:])
+		if err != nil || nRead == 0 {
 			return false
 		}
 	}
@@ -179,27 +492,296 @@ func loadOmarchyTheme(sys Syscall, env Env, dst *render.Theme, lastHash *u64) bo
 	return false
 }
 
-func saveEditorFile(ed *Editor, sys Syscall) with Div, Unsafe {
-	if ed.FileNameLen == 0 {
+// saveEditorFile writes the entire Persistent SumTree atomically (temp file + rename).
+//   - Layer 1 (resident RAM, no WAL, <= scratch): single CopyRange + WriteFileAtomic
+//   - Layer 2 (disk-backed and/or WAL-spilled): streaming piece-by-piece atomic save
+//     from Orig + WAL + AddTail into .tmp -> FS.Rename -> O(1) WAL cleanup!
+func saveEditorFile(ed *core.Editor, fs FS, scratch []byte) {
+	if ed.FileNameLen == 0 || ed.ReadOnly {
 		return
 	}
-	errno := term.WriteFileAtomic(sys, ed.FileName[:ed.FileNameLen], ed.Buf.FirstHalf(), ed.Buf.SecondHalf())
-	if errno != 0 {
-		var msg [128]byte
-		n := formatTo(msg[:], "Save failed (errno=%d)", errno)
-		ed.SetStatus(msg[:n])
-	} else {
-		ed.Hist.MarkSaved()
-		var msg [128]byte
-		n := formatTo(msg[:], "Saved %d bytes", u64(ed.Buf.Len()))
-		ed.SetStatus(msg[:n])
+	path := ed.FileName[:ed.FileNameLen]
+	docLen := ed.Buf.Len64()
+	if !ed.Buf.DiskBacked() && !ed.Buf.WalActive() && docLen <= u64(len(scratch)) {
+		n := ed.Buf.CopyRange(0, usize(docLen), scratch)
+		if err := term.WriteFileAtomic(fs, path, scratch[:n], scratch[:0]); err != nil {
+			ed.SetStatusStr("Save failed")
+		} else {
+			ed.Buf.MarkSaved()
+			var msg [128]byte
+			mn := formatTo(msg[:], "Saved %d bytes", u64(n))
+			ed.SetStatus(msg[:mn])
+		}
+		ed.NeedRedraw = true
+		return
 	}
+
+	var tmpBuf [512]byte
+	if len(path)+12 > len(tmpBuf) {
+		ed.SetStatusStr("Save failed (path too long)")
+		ed.NeedRedraw = true
+		return
+	}
+	tn := formatTo(tmpBuf[:], "%s.fincore.tmp", path)
+	tmpPath := tmpBuf[:tn]
+	tmpStr := string(tmpPath)
+	pathStr := string(path)
+
+	var wpBuf [512]byte
+	wn := walPathFor(ed, wpBuf[:])
+	walPath := wpBuf[:wn]
+
+	if err := fs.WriteFile(tmpStr, scratch[:0]); err != nil {
+		ed.SetStatusStr("Save failed (cannot create temp file)")
+		ed.NeedRedraw = true
+		return
+	}
+
+	rootID := ed.Buf.Root()
+	addDisk := ed.Buf.AddDiskLen()
+	addTail := ed.Buf.AddTailBytes()
+	var docOff u64 = 0
+	var pChunk [64]buffer.SumPiece
+
+	for outer := usize(0); outer < 65536 && docOff < docLen; outer++ {
+		nP, got := ed.Buf.ExtractPiecesFromRoot(rootID, docOff, docLen-docOff, pChunk[:])
+		if nP == 0 || got == 0 {
+			break
+		}
+		for i := usize(0); i < nP; i++ {
+			p := pChunk[i]
+			if p.Len == 0 {
+				continue
+			}
+			src := p.Src()
+			baseOff := p.Off()
+			if src == buffer.PieceAdd {
+				var pOff u64 = 0
+				if baseOff < addDisk {
+					walEnd := baseOff + p.Len
+					if walEnd > addDisk {
+						walEnd = addDisk
+					}
+					walNeed := walEnd - baseOff
+					if !wal.StreamCopy(fs, walPath, tmpPath, baseOff, walNeed, scratch) {
+						_ = fs.RemoveAll(tmpStr)
+						ed.SetStatusStr("Save failed (WAL stream error)")
+						ed.NeedRedraw = true
+						return
+					}
+					pOff = walNeed
+				}
+				if pOff < p.Len {
+					tStart := usize((baseOff + pOff) - addDisk)
+					tLen := usize(p.Len - pOff)
+					if tStart+tLen <= len(addTail) {
+						if err := fs.AppendFile(tmpStr, addTail[tStart:tStart+tLen]); err != nil {
+							_ = fs.RemoveAll(tmpStr)
+							ed.SetStatusStr("Save failed (write error)")
+							ed.NeedRedraw = true
+							return
+						}
+					}
+				}
+			} else if !ed.Buf.DiskBacked() {
+				var pOff u64 = 0
+				for step := usize(0); step < 65536 && pOff < p.Len; step++ {
+					rem := p.Len - pOff
+					want := len(scratch)
+					if u64(want) > rem {
+						want = usize(rem)
+					}
+					copied := ed.Buf.CopyRange64(docOff+pOff, want, scratch[:want])
+					if copied == 0 {
+						break
+					}
+					if err := fs.AppendFile(tmpStr, scratch[:copied]); err != nil {
+						_ = fs.RemoveAll(tmpStr)
+						ed.SetStatusStr("Save failed (write error)")
+						ed.NeedRedraw = true
+						return
+					}
+					pOff += u64(copied)
+				}
+			} else {
+				if !wal.StreamCopy(fs, path, tmpPath, baseOff, p.Len, scratch) {
+					_ = fs.RemoveAll(tmpStr)
+					ed.SetStatusStr("Save failed (source stream error)")
+					ed.NeedRedraw = true
+					return
+				}
+			}
+			docOff += p.Len
+		}
+	}
+	if err := fs.Rename(tmpStr, pathStr); err != nil {
+		_ = fs.RemoveAll(tmpStr)
+		ed.SetStatusStr("Save failed (atomic rename error)")
+		ed.NeedRedraw = true
+		return
+	}
+	// O(1) WAL reclamation via `std/wal.Cleanup`
+	wal.Cleanup(fs, walPath, &ed.Buf.Wal)
+	savedCur := u64(ed.Cursor)
+	savedWin := ed.WindowOff
+	_ = ed.Buf.OpenDisk(docLen)
+	ed.LargeMode = true
+	ed.FileTotalSize = docLen
+	_ = loadLargeWindow(fs, ed, savedWin, savedCur)
+	var msg [128]byte
+	mn := formatTo(msg[:], "Saved %d bytes (SumTree atomic)", docLen)
+	ed.SetStatus(msg[:mn])
 	ed.NeedRedraw = true
 }
 
-driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe {
+func shouldSkipWorkspaceDir(name const []byte) bool {
+	return strings.EqualStr(name, "bin") ||
+		strings.EqualStr(name, "target") ||
+		strings.EqualStr(name, "node_modules") ||
+		strings.EqualStr(name, "build") ||
+		strings.EqualStr(name, "dist") ||
+		strings.EqualStr(name, "__pycache__") ||
+		strings.EqualStr(name, "vendor")
+}
+
+// scanWorkspaceFiles populates `fl` with relative file paths under the current working directory
+// using a bounded, zero-alloc BFS over safe `FS.ListDir` + `FS.IsDir`.
+func scanWorkspaceFiles(fs FS, fl *core.FileList) {
+	fl.Reset()
+	var qBuf [8192]byte
+	var qOff [128]u32
+	var qLen [128]u16
+	var qDepth [128]u8
+	qUsed := usize(0)
+	qHead := usize(0)
+	qTail := usize(1)
+	qOff[0] = 0
+	qLen[0] = 0 // empty prefix represents "."
+	qDepth[0] = 0
+
+	var entries [16384]byte
+	var pathBuf [512]byte
+
+	for step := usize(0); step < 128 && qHead < qTail && fl.Count < core.MaxWorkspaceFiles; step++ {
+		dOff := usize(qOff[qHead])
+		dLen := usize(qLen[qHead])
+		depth := qDepth[qHead]
+		qHead++
+
+		dirPath := "."
+		if dLen > 0 {
+			dirPath = string(qBuf[dOff : dOff+dLen])
+		}
+		nEnt := fs.ListDir(dirPath, entries[:])
+		if nEnt == 0 {
+			continue
+		}
+		pos := usize(0)
+		for iter := usize(0); iter < 1024 && pos < nEnt && fl.Count < core.MaxWorkspaceFiles; iter++ {
+			nl := pos
+			for nl < nEnt && entries[nl] != '\n' {
+				nl++
+			}
+			name := entries[pos:nl]
+			pos = nl + 1
+			if len(name) == 0 {
+				continue
+			}
+			var pn usize = 0
+			if dLen == 0 {
+				pn = core.CopyClamp(pathBuf[:], name)
+			} else {
+				pn = formatTo(pathBuf[:], "%s/%s", qBuf[dOff:dOff+dLen], name)
+			}
+			if pn == 0 {
+				continue
+			}
+			full := pathBuf[:pn]
+			if fs.IsDir(string(full)) {
+				if depth < 6 && !shouldSkipWorkspaceDir(name) && qTail < 128 && qUsed+pn <= len(qBuf) {
+					for i := usize(0); i < pn; i++ {
+						qBuf[qUsed+i] = full[i]
+					}
+					qOff[qTail] = u32(qUsed)
+					qLen[qTail] = u16(pn)
+					qDepth[qTail] = depth + 1
+					qUsed += pn
+					qTail++
+				}
+			} else {
+				_ = fl.Add(full)
+			}
+		}
+	}
+}
+
+func isCodeLang(lang u8) bool {
+	return lang == syntax.LangFinCore || lang == syntax.LangGo || lang == syntax.LangRust || lang == syntax.LangPython || lang == syntax.LangC
+}
+
+// scanWorkspaceIndex refreshes the project file list and extracts top-level declarations
+// from the active buffer first, followed by every other source file in the workspace.
+func scanWorkspaceIndex(fs FS, ed *core.Editor, scratch []byte) {
+	scanWorkspaceFiles(fs, &ed.Files)
+	ed.WsSymbols.Reset()
+
+	// Find index of currently open file inside ed.Files (if present) so its symbols carry its path
+	curFile := ed.FileName[:ed.FileNameLen]
+	curIdx := core.CurBufFileIdx
+	if len(curFile) > 0 {
+		for i := usize(0); i < ed.Files.Count; i++ {
+			fp := ed.Files.Get(i)
+			if core.EndsWithPath(curFile, fp) && core.EndsWithPath(fp, curFile) {
+				curIdx = u16(i)
+				break
+			}
+		}
+	}
+	// 1. Live active buffer first (captures unsaved declarations too)
+	core.ScanBufferWorkspaceSymbols(&ed.Buf, &ed.Lines, ed.Lang, curIdx, &ed.WsSymbols)
+
+	// 2. All other source files in the project
+	for i := usize(0); i < ed.Files.Count && ed.WsSymbols.Count < core.MaxWorkspaceSymbols; i++ {
+		if u16(i) == curIdx {
+			continue
+		}
+		fp := ed.Files.Get(i)
+		lang := syntax.DetectLang(fp)
+		if !isCodeLang(lang) {
+			continue
+		}
+		nRead, err := term.ReadFile(fs, fp, scratch)
+		if err != nil || nRead == 0 {
+			continue
+		}
+		core.ScanBytesWorkspaceSymbols(scratch[:nRead], lang, u16(i), &ed.WsSymbols)
+	}
+
+	// 3. Populate & solve the project-wide std/datalog CodeGraph (calls, dead, cycles, caps)
+	ed.Graph.RegisterSymbols(&ed.WsSymbols)
+	core.ScanBufferCodeGraph(&ed.Buf, &ed.Lines, ed.Lang, curIdx, &ed.WsSymbols, &ed.Graph)
+	for i := usize(0); i < ed.Files.Count; i++ {
+		if u16(i) == curIdx {
+			continue
+		}
+		fp := ed.Files.Get(i)
+		lang := syntax.DetectLang(fp)
+		if !isCodeLang(lang) {
+			continue
+		}
+		nRead, err := term.ReadFile(fs, fp, scratch)
+		if err != nil || nRead == 0 {
+			continue
+		}
+		core.ScanBytesCodeGraph(scratch[:nRead], lang, u16(i), &ed.WsSymbols, &ed.Graph)
+	}
+	ed.Graph.Solve()
+	ed.RefreshDatalogMetrics()
+}
+
+driver func main(io Stdio, fs FS, env Env, ex Exec, mem Mem) error with Div {
 	// Parse CLI arguments
-	var fileArg [MaxFileNameLen]byte
+	var fileArg [core.MaxFileNameLen]byte
 	fileArgLen := usize(0)
 	var startLine usize = 0
 	var lspOverride [256]byte
@@ -208,15 +790,15 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 
 	argc := env.ArgsCount()
 	for i := usize(1); i < argc; i++ {
-		a := const []byte(env.Arg(i))
-		if strEqBytes(a, "--version") || strEqBytes(a, "-v") {
+		arg := env.Arg(i)
+		if arg == "--version" || arg == "-v" {
 			return io.WriteStdout("fincore-edit v" + EditVersion + " (zero-GC, zero-libc, FinCore LSP)\n")
 		}
-		if strEqBytes(a, "--no-lsp") {
+		if arg == "--no-lsp" {
 			disableLsp = true
 			continue
 		}
-		if strEqBytes(a, "--lsp") && i+1 < argc {
+		if arg == "--lsp" && i+1 < argc {
 			i++
 			lp := const []byte(env.Arg(i))
 			ln := len(lp)
@@ -229,17 +811,19 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 			lspOverrideLen = ln
 			continue
 		}
-		if strEqBytes(a, "--help") || strEqBytes(a, "-h") {
+		if arg == "--help" || arg == "-h" {
 			return io.WriteStdout(
 				"fincore-edit v" + EditVersion + " — modern zero-libc terminal text editor with FinCore LSP\n\n" +
 					"Usage: edit [--lsp <finc-path>] [--no-lsp] [file[:line]]\n\n" +
 					"Shortcuts:\n" +
+					"  Ctrl+P          Command Palette (Commands, @ symbols, # files, ? datalog, : line)\n" +
 					"  Ctrl+S          Atomic save (fdatasync + rename)\n" +
 					"  Ctrl+Z / Ctrl+Y Undo / Redo\n" +
 					"  Ctrl+F          Live incremental search\n" +
 					"  Ctrl+G          Go to line\n" +
-					"  Alt+K           LSP Hover popup (type & effects at cursor)\n" +
+					"  Alt+K           Hover popup (LSP type/effects + Datalog impact & caps)\n" +
 					"  F12 / Alt+G     LSP Go to Definition (across files & packages)\n" +
+					"  Alt+R / Sh+F12  LSP Find References (interactive picker)\n" +
 					"  Alt+Left / ^O   Jump back to previous file/cursor\n" +
 					"  Alt+N / Alt+P   Next / Previous LSP diagnostic\n" +
 					"  Ctrl+C / X / V  Copy / Cut / Paste (+ OSC 52 clipboard)\n" +
@@ -251,10 +835,10 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 			)
 		}
 		if fileArgLen == 0 {
-			p, ln := parseFileArg(a)
+			p, ln := parseFileArg(const []byte(arg))
 			n := len(p)
-			if n > MaxFileNameLen {
-				n = MaxFileNameLen
+			if n > core.MaxFileNameLen {
+				n = core.MaxFileNameLen
 			}
 			for k := usize(0); k < n; k++ {
 				fileArg[k] = p[k]
@@ -264,201 +848,225 @@ driver func main(io Stdio, env Env, mem Mem, sys Syscall) error with Div, Unsafe
 		}
 	}
 
-	// Reserve a single deterministic 16 MiB demand-paged virtual slab (0 malloc, 0 GC)
-	scope slab := mem.Reserve(SlabSizeBytes) {
-		sa := arena.FromSlice(slab.Bytes())
-		textBacking := sa.AllocBytes(TextBufBytes)?
-		undoPay := sa.AllocBytes(UndoPayloadBytes)?
-		clipBacking := sa.AllocBytes(ClipBufBytes)?
-		frameBuf := sa.AllocBytes(FrameBufBytes)?
-		lspScratch := sa.AllocBytes(LspScratchBytes)?
-		lspOut := sa.AllocBytes(LspScratchBytes)?
+	// 100% static stack storage — zero dynamic memory, zero mmap, zero VirtualAlloc, zero Globals!
+	//   - finc's Datalog optimizer statically synthesizes the exact hardware-optimal size of every `[auto]byte`
+	//   - Active LRU page cache auto-tunes at startup to host CPU's real L2 cache via zero-syscall CPUID!
+	var st core.EditorStorage
+	rows, cols, _ := term.GetWinSize(io)
+	var ed core.Editor
+	ed.Buf = buffer.NewSumTree(st.PageData[:], st.AddTail[:], st.Nodes[:], st.Versions[:])
+	ed.Buf.TuneCacheForL2(mem.L2CacheBytes())
+	ed.Lines = buffer.NewLineIndex(st.Lines[:])
+	ed.ClipBuf = st.ClipOsc[:]
+	ed.Files.Arena = st.FilesArena[:]
+	ed.WsSymbols.Arena = st.SymsArena[:]
+	ed.InitDefaults(rows, cols)
+	var themeHash u64 = 0
+	var themeTicks u32 = 0
+	_ = loadOmarchyTheme(fs, env, &ed.Theme, &themeHash)
 
-		// Static line index & undo op slots carved safely from heapless stack/slab
-		var lineStarts [MaxLineCount]u32
-		var undoOps [buffer.MaxUndoOps]buffer.UndoOp
+	if fileArgLen > 0 {
+		openInitialFile(fs, &ed, fileArg[:fileArgLen], startLine, st.PageData[:])
+	} else {
+		ed.SetStatusStr("fincore-edit v" + EditVersion + " — Ctrl+P Palette  Ctrl+S Save  Ctrl+F Find  Ctrl+Q Quit")
+	}
+	if !ed.LargeMode {
+		scanWorkspaceIndex(fs, &ed, st.LspScratch[:])
+	}
 
-		rows, cols, _ := term.GetWinSize(sys)
-		ed := Editor{
-			Buf:     buffer.NewGapBuf(textBacking),
-			Lines:   buffer.NewLineIndex(lineStarts[:]),
-			Hist:    buffer.NewHistory(undoOps[:], undoPay),
-			ClipBuf: clipBacking,
-		}
-		ed.InitDefaults(rows, cols)
-		var themeHash u64 = 0
-		var themeTicks u32 = 0
-		_ = loadOmarchyTheme(sys, env, &ed.Theme, &themeHash)
-
-		if fileArgLen > 0 {
-			ed.SetFileName(fileArg[:fileArgLen])
-			nRead, errno := term.ReadFile(sys, ed.FileName[:ed.FileNameLen], textBacking)
-			if errno == 0 {
-				ed.Buf.AdoptPrefix(nRead)
-				ed.Lines.Sync(&ed.Buf)
-				if startLine > 0 {
-					ed.JumpToLine(startLine)
-				}
-				var msg [128]byte
-				mn := formatTo(msg[:], "Opened %d lines (%d bytes)", u64(ed.Lines.LineCount()), u64(ed.Buf.Len()))
-				ed.SetStatus(msg[:mn])
-			} else if errno == term.ErrNoEnt {
-				ed.SetStatusStr("New file")
-			} else {
-				var msg [128]byte
-				mn := formatTo(msg[:], "Open failed (errno=%d)", errno)
-				ed.SetStatus(msg[:mn])
+	// Start live `finc lsp` automatically when editing editable FinCore (.fc) files
+	var lspCli lsp.Client
+	if !disableLsp && !ed.LargeMode && ed.Lang == syntax.LangFinCore && ed.FileNameLen > 0 {
+		var fincPath [512]byte
+		if fpLen, okF := lsp.FindFincBinary(fs, env, lspOverride[:lspOverrideLen], fincPath[:]); okF {
+			if lspCli.Start(ex, env, fincPath[:fpLen], ed.FileName[:ed.FileNameLen]) {
+				ed.LspActive = true
+				ed.LspSyncVer = ed.Buf.Version()
+				doc := lspDocBytes(&ed, st.FrameBuf[:])
+				lspCli.SendDidOpen(doc, doc[:0], st.LspScratch[:], st.LspOut[:])
 			}
+		}
+	}
+	defer lspCli.Stop()
+
+	var tty term.TTY
+	if err := tty.EnterRaw(io); err != nil {
+		_ = io.WriteStdout(const []byte("edit: stdin is not a TTY\n"))
+		return nil
+	}
+	defer tty.Restore(io)
+
+	var inBuf [2048]byte
+	var lspMsg lsp.ParsedMsg
+	var lspSyms lsp.SymbolList
+	for !ed.WantQuit {
+		// Check terminal resize
+		nr, nc, okW := term.GetWinSize(io)
+		if okW && (nr != ed.ScreenRows || nc != ed.ScreenCols) {
+			ed.ScreenRows = nr
+			ed.ScreenCols = nc
+			ed.NeedRedraw = true
+		}
+
+		if ed.NeedRedraw {
+			nFrame := ed.Render(st.FrameBuf[:])
+			if nFrame > 0 {
+				_ = term.WriteStdout(io, st.FrameBuf[:nFrame])
+			}
+		}
+
+		inReady := false
+		lspReady := false
+		nIn := usize(0)
+		if lspCli.Active {
+			inReady, lspReady = lspCli.PollWithStdin(50)
 		} else {
-			ed.SetStatusStr("fincore-edit v" + EditVersion + " — Ctrl+S Save  Ctrl+F Find  Ctrl+Q Quit")
+			nIn, inReady = term.ReadStdinTimeout(io, inBuf[:], 50)
 		}
 
-		// Ignore SIGPIPE so a broken LSP pipe returns EPIPE instead of killing edit
-		term.IgnoreSigPipe(sys)
-
-		// Start live `finc lsp` automatically when editing FinCore (.fc) files
-		var lspCli lsp.Client
-		if !disableLsp && ed.Lang == syntax.LangFinCore && ed.FileNameLen > 0 {
-			var fincPath [512]byte
-			if fpLen, okF := lsp.FindFincBinary(sys, env, lspOverride[:lspOverrideLen], fincPath[:]); okF {
-				if lspCli.Start(sys, env, fincPath[:fpLen], ed.FileName[:ed.FileNameLen]) {
-					ed.LspActive = true
-					ed.LspSyncVer = ed.Buf.Version()
-					lspCli.SendDidOpen(sys, ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
-				}
-			}
-		}
-		defer lspCli.Stop(sys)
-
-		var tty term.TTY
-		if rawErr := tty.EnterRaw(sys); rawErr != 0 {
-			var emsg [128]byte
-			en := formatTo(emsg[:], "edit: stdin is not a TTY (errno=%d)\n", rawErr)
-			_ = io.WriteStdout(emsg[:en])
-			return nil
-		}
-		defer tty.Restore(sys)
-
-		var inBuf [2048]byte
-		var lspMsg lsp.ParsedMsg
-		for !ed.WantQuit {
-			// Check terminal resize
-			nr, nc, okW := term.GetWinSize(sys)
-			if okW && (nr != ed.ScreenRows || nc != ed.ScreenCols) {
-				ed.ScreenRows = nr
-				ed.ScreenCols = nc
-				ed.NeedRedraw = true
-			}
-
-			if ed.NeedRedraw {
-				nFrame := ed.Render(frameBuf)
-				if nFrame > 0 {
-					_ = term.WriteStdout(sys, frameBuf[:nFrame])
-				}
-			}
-
-			lspFD := i32(-1)
-			if lspCli.Active {
-				lspFD = lspCli.OutFD
-			}
-			inReady, lspReady := term.PollStdinOrFD(sys, lspFD, 50)
-
-			// Drain incoming LSP diagnostics / hover / definition replies
-			if lspReady && lspCli.Active {
-				if lspCli.ReadAvailable(sys) {
-					for lspCli.NextMessage(&ed.Diags, &lspMsg) {
-						ed.ApplyLspMsg(&lspMsg)
-						if ed.WantOpenFile {
-							openTargetFile(&ed, &lspCli, sys, textBacking, lspScratch, lspOut)
-						}
+		// Drain incoming LSP diagnostics / hover / definition / references replies
+		if lspReady && lspCli.Active {
+			if lspCli.ReadAvailable() {
+				for lspCli.NextMessage(&ed.Diags, &ed.Refs, &lspSyms, &lspMsg) {
+					ed.ApplyLspMsg(&lspMsg)
+					if ed.WantOpenFile {
+						openTargetFile(&ed, &lspCli, fs, env, st.PageData[:], st.FrameBuf[:], st.LspScratch[:], st.LspOut[:])
 					}
 				}
-				if !lspCli.Active {
-					ed.LspActive = false
-					ed.SetStatusStr("LSP disconnected")
-					ed.NeedRedraw = true
-				}
 			}
-			if !lspCli.Active && ed.LspActive {
+			if !lspCli.Active {
 				ed.LspActive = false
 				ed.SetStatusStr("LSP disconnected")
 				ed.NeedRedraw = true
 			}
+		}
+		if !lspCli.Active && ed.LspActive {
+			ed.LspActive = false
+			ed.SetStatusStr("LSP disconnected")
+			ed.NeedRedraw = true
+		}
 
-			if !inReady {
-				// Debounce didChange (~150ms idle after edits) so typing stays 0ms-latency
-				if lspCli.Active && ed.Buf.Version() != ed.LspSyncVer {
-					ed.IdleTicks++
-					if ed.IdleTicks >= 3 {
-						ed.IdleTicks = 0
-						ed.LspSyncVer = ed.Buf.Version()
-						lspCli.SendDidChange(sys, ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
-					}
+		if !inReady {
+			// Debounce didChange (~150ms idle after edits) so typing stays 0ms-latency
+			if !ed.RefsOpen && !ed.PalOpen && !ed.LargeMode && lspCli.Active && ed.Buf.Version() != ed.LspSyncVer {
+				ed.IdleTicks++
+				if ed.IdleTicks >= 3 {
+					ed.IdleTicks = 0
+					ed.LspSyncVer = ed.Buf.Version()
+					doc := lspDocBytes(&ed, st.FrameBuf[:])
+					lspCli.SendDidChange(doc, doc[:0], st.LspScratch[:], st.LspOut[:])
 				}
-				// Poll Omarchy colors.toml (~1s idle) for live theme switches across symlink swaps
-				themeTicks++
-				if themeTicks >= 20 {
-					themeTicks = 0
-					if loadOmarchyTheme(sys, env, &ed.Theme, &themeHash) {
-						ed.NeedRedraw = true
-					}
-				}
-				continue
 			}
+			// Poll Omarchy colors.toml (~1s idle) for live theme switches across symlink swaps
+			themeTicks++
+			if themeTicks >= 20 {
+				themeTicks = 0
+				if loadOmarchyTheme(fs, env, &ed.Theme, &themeHash) {
+					ed.NeedRedraw = true
+				}
+			}
+			continue
+		}
 
-			ed.IdleTicks = 0
-			nIn := term.ReadStdin(sys, inBuf[:])
-			pos := usize(0)
-			for pos < nIn {
-				ev, consumed := input.ParseNext(inBuf[pos:nIn])
-				if consumed == 0 {
-					break
+		ed.IdleTicks = 0
+		if lspCli.Active {
+			nIn = term.ReadStdin(io, inBuf[:])
+		}
+		pos := usize(0)
+		for pos < nIn {
+			ev, consumed := input.ParseNext(inBuf[pos:nIn])
+			if consumed == 0 {
+				break
+			}
+			pos += consumed
+			ed.HandleEvent(ev)
+			if ed.Buf.WantWalFlush() {
+				_ = flushWalIfNeeded(fs, &ed)
+			}
+			if ed.WantClipSync {
+				ed.WantClipSync = false
+				term.CopyOSC52(io, ed.ClipBuf[:ed.ClipLen])
+			}
+			if ed.WantSave {
+				ed.WantSave = false
+				saveEditorFile(&ed, fs, st.LspScratch[:])
+				if !ed.LargeMode {
+					scanWorkspaceIndex(fs, &ed, st.LspScratch[:])
 				}
-				pos += consumed
-				ed.HandleEvent(ev)
-				if ed.WantClipSync {
-					ed.WantClipSync = false
-					term.CopyOSC52(sys, ed.ClipBuf[:ed.ClipLen])
-				}
-				if ed.WantSave {
-					ed.WantSave = false
-					saveEditorFile(&ed, sys)
-					if lspCli.Active {
-						if ed.Buf.Version() != ed.LspSyncVer {
-							ed.LspSyncVer = ed.Buf.Version()
-							lspCli.SendDidChange(sys, ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
-						}
-						lspCli.SendDidSave(sys)
+				if lspCli.Active && !ed.LargeMode {
+					if ed.Buf.Version() != ed.LspSyncVer {
+						ed.LspSyncVer = ed.Buf.Version()
+						doc := lspDocBytes(&ed, st.FrameBuf[:])
+						lspCli.SendDidChange(doc, doc[:0], st.LspScratch[:], st.LspOut[:])
 					}
+					lspCli.SendDidSave()
 				}
-				if ed.WantHover {
-					ed.WantHover = false
-					if lspCli.Active {
-						if ed.Buf.Version() != ed.LspSyncVer {
-							ed.LspSyncVer = ed.Buf.Version()
-							lspCli.SendDidChange(sys, ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
-						}
-						lspCli.RequestHover(sys, ed.HoverLine, ed.HoverCol)
+			}
+			if ed.WantHover {
+				ed.WantHover = false
+				if lspCli.Active && !ed.LargeMode {
+					if ed.Buf.Version() != ed.LspSyncVer {
+						ed.LspSyncVer = ed.Buf.Version()
+						doc := lspDocBytes(&ed, st.FrameBuf[:])
+						lspCli.SendDidChange(doc, doc[:0], st.LspScratch[:], st.LspOut[:])
 					}
+					lspCli.RequestHover(ed.HoverLine, ed.HoverCol)
 				}
-				if ed.WantDef {
-					ed.WantDef = false
-					if lspCli.Active {
-						if ed.Buf.Version() != ed.LspSyncVer {
-							ed.LspSyncVer = ed.Buf.Version()
-							lspCli.SendDidChange(sys, ed.Buf.FirstHalf(), ed.Buf.SecondHalf(), lspScratch, lspOut)
-						}
-						lspCli.RequestDefinition(sys, ed.DefLine, ed.DefCol)
+			}
+			if ed.WantDef {
+				ed.WantDef = false
+				if lspCli.Active && !ed.LargeMode {
+					if ed.Buf.Version() != ed.LspSyncVer {
+						ed.LspSyncVer = ed.Buf.Version()
+						doc := lspDocBytes(&ed, st.FrameBuf[:])
+						lspCli.SendDidChange(doc, doc[:0], st.LspScratch[:], st.LspOut[:])
 					}
+					lspCli.RequestDefinition(ed.DefLine, ed.DefCol)
 				}
-				if ed.WantOpenFile {
-					openTargetFile(&ed, &lspCli, sys, textBacking, lspScratch, lspOut)
+			}
+			if ed.WantRefs {
+				ed.WantRefs = false
+				if lspCli.Active && !ed.LargeMode {
+					if ed.Buf.Version() != ed.LspSyncVer {
+						ed.LspSyncVer = ed.Buf.Version()
+						doc := lspDocBytes(&ed, st.FrameBuf[:])
+						lspCli.SendDidChange(doc, doc[:0], st.LspScratch[:], st.LspOut[:])
+					}
+					lspCli.RequestReferences(ed.RefsLine, ed.RefsCol)
 				}
-				if ed.WantQuit {
-					break
+			}
+			if ed.WantScanFiles {
+				ed.WantScanFiles = false
+				scanWorkspaceIndex(fs, &ed, st.LspScratch[:])
+				if ed.PalOpen {
+					ed.RefreshPalette()
 				}
+			}
+			if ed.WantOpenFile {
+				openTargetFile(&ed, &lspCli, fs, env, st.PageData[:], st.FrameBuf[:], st.LspScratch[:], st.LspOut[:])
+			}
+			if ed.WantLoadWindow {
+				ed.WantLoadWindow = false
+				_ = loadLargeWindow(fs, &ed, ed.WantWindowOff, ed.WantWindowCursorOff)
+			}
+			if ed.WantLargeSearch {
+				searchLargeFileForward(fs, &ed, st.LspScratch[:])
+			}
+			if ed.WantLspSyncFile {
+				ed.WantLspSyncFile = false
+				if lspCli.Active && !ed.LargeMode && ed.Lang == syntax.LangFinCore {
+					ed.LspSyncVer = ed.Buf.Version()
+					doc := lspDocBytes(&ed, st.FrameBuf[:])
+					lspCli.SwitchFile(env, ed.FileName[:ed.FileNameLen], doc, doc[:0], st.LspScratch[:], st.LspOut[:])
+				}
+			}
+			if ed.WantQuit {
+				break
 			}
 		}
 	}
+	var wpBuf [512]byte
+	wn := walPathFor(&ed, wpBuf[:])
+	wal.Cleanup(fs, wpBuf[:wn], &ed.Buf.Wal)
 	return nil
 }

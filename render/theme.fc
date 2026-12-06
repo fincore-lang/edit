@@ -1,5 +1,7 @@
 package render pure
 
+import "std/strings"
+
 // RGB holds a 24-bit TrueColor channel triple.
 type RGB struct {
 	R u8
@@ -139,19 +141,6 @@ func parseHexRGB(s const []byte) (RGB, bool) {
 	}, true
 }
 
-func eqKey(a const []byte, lit string) bool {
-	b := const []byte(lit)
-	if len(a) != len(b) {
-		return false
-	}
-	for i := usize(0); i < len(a); i++ {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
 // ParseOmarchyColors parses Omarchy's `colors.toml` (both modern semantic keys like
 // `background`/`lighter_background`/`accent`/`magenta` and legacy `color0..15` keys)
 // into a complete dark- or light-aware editor Theme.
@@ -283,85 +272,85 @@ func ParseOmarchyColors(toml const []byte) (Theme, bool) {
 		}
 		parsedCount++
 
-		if eqKey(key, "background") {
+		if strings.EqualStr(key, "background") {
 			bg = c
 			hasBg = true
-		} else if eqKey(key, "lighter_background") {
+		} else if strings.EqualStr(key, "lighter_background") {
 			lightBg = c
 			hasLightBg = true
-		} else if eqKey(key, "dark_background") {
+		} else if strings.EqualStr(key, "dark_background") {
 			darkBg = c
 			hasDarkBg = true
-		} else if eqKey(key, "selection") || eqKey(key, "selection_background") {
+		} else if strings.EqualStr(key, "selection") || strings.EqualStr(key, "selection_background") {
 			selBg = c
 			hasSelBg = true
-		} else if eqKey(key, "muted") || eqKey(key, "color8") {
-			if !hasMuted || eqKey(key, "muted") {
+		} else if strings.EqualStr(key, "muted") || strings.EqualStr(key, "color8") {
+			if !hasMuted || strings.EqualStr(key, "muted") {
 				muted = c
 				hasMuted = true
 			}
-		} else if eqKey(key, "foreground") {
+		} else if strings.EqualStr(key, "foreground") {
 			fg = c
 			hasFg = true
-		} else if eqKey(key, "dark_foreground") {
+		} else if strings.EqualStr(key, "dark_foreground") {
 			darkFg = c
 			hasDarkFg = true
-		} else if eqKey(key, "light_foreground") {
+		} else if strings.EqualStr(key, "light_foreground") {
 			lightFg = c
 			hasLightFg = true
-		} else if eqKey(key, "bright_foreground") || eqKey(key, "color15") {
-			if !hasBrightFg || eqKey(key, "bright_foreground") {
+		} else if strings.EqualStr(key, "bright_foreground") || strings.EqualStr(key, "color15") {
+			if !hasBrightFg || strings.EqualStr(key, "bright_foreground") {
 				brightFg = c
 				hasBrightFg = true
 			}
-		} else if eqKey(key, "accent") {
+		} else if strings.EqualStr(key, "accent") {
 			accent = c
 			hasAccent = true
-		} else if eqKey(key, "red") || eqKey(key, "color1") {
-			if !hasRed || eqKey(key, "red") {
+		} else if strings.EqualStr(key, "red") || strings.EqualStr(key, "color1") {
+			if !hasRed || strings.EqualStr(key, "red") {
 				red = c
 				hasRed = true
 			}
-		} else if eqKey(key, "yellow") || eqKey(key, "color3") {
-			if !hasYellow || eqKey(key, "yellow") {
+		} else if strings.EqualStr(key, "yellow") || strings.EqualStr(key, "color3") {
+			if !hasYellow || strings.EqualStr(key, "yellow") {
 				yellow = c
 				hasYellow = true
 			}
-		} else if eqKey(key, "orange") {
+		} else if strings.EqualStr(key, "orange") {
 			orange = c
 			hasOrange = true
-		} else if eqKey(key, "green") || eqKey(key, "color2") {
-			if !hasGreen || eqKey(key, "green") {
+		} else if strings.EqualStr(key, "green") || strings.EqualStr(key, "color2") {
+			if !hasGreen || strings.EqualStr(key, "green") {
 				green = c
 				hasGreen = true
 			}
-		} else if eqKey(key, "cyan") || eqKey(key, "color6") {
-			if !hasCyan || eqKey(key, "cyan") {
+		} else if strings.EqualStr(key, "cyan") || strings.EqualStr(key, "color6") {
+			if !hasCyan || strings.EqualStr(key, "cyan") {
 				cyan = c
 				hasCyan = true
 			}
-		} else if eqKey(key, "blue") || eqKey(key, "color4") {
-			if !hasBlue || eqKey(key, "blue") {
+		} else if strings.EqualStr(key, "blue") || strings.EqualStr(key, "color4") {
+			if !hasBlue || strings.EqualStr(key, "blue") {
 				blue = c
 				hasBlue = true
 			}
-		} else if eqKey(key, "magenta") || eqKey(key, "color5") {
-			if !hasMagenta || eqKey(key, "magenta") {
+		} else if strings.EqualStr(key, "magenta") || strings.EqualStr(key, "color5") {
+			if !hasMagenta || strings.EqualStr(key, "magenta") {
 				magenta = c
 				hasMagenta = true
 			}
-		} else if eqKey(key, "bright_cyan") || eqKey(key, "color14") {
-			if !hasBrightCyan || eqKey(key, "bright_cyan") {
+		} else if strings.EqualStr(key, "bright_cyan") || strings.EqualStr(key, "color14") {
+			if !hasBrightCyan || strings.EqualStr(key, "bright_cyan") {
 				brightCyan = c
 				hasBrightCyan = true
 			}
-		} else if eqKey(key, "bright_yellow") || eqKey(key, "color11") {
-			if !hasBrightYellow || eqKey(key, "bright_yellow") {
+		} else if strings.EqualStr(key, "bright_yellow") || strings.EqualStr(key, "color11") {
+			if !hasBrightYellow || strings.EqualStr(key, "bright_yellow") {
 				brightYellow = c
 				hasBrightYellow = true
 			}
-		} else if eqKey(key, "bright_blue") || eqKey(key, "color12") {
-			if !hasBrightBlue || eqKey(key, "bright_blue") {
+		} else if strings.EqualStr(key, "bright_blue") || strings.EqualStr(key, "color12") {
+			if !hasBrightBlue || strings.EqualStr(key, "bright_blue") {
 				brightBlue = c
 				hasBrightBlue = true
 			}

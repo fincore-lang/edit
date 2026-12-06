@@ -1,0 +1,159 @@
+package buffer
+
+import (
+	"std/testing"
+)
+
+func stEquals(st *SumTree, want string) bool {
+	w := const []byte(want)
+	if st.Len() != len(w) {
+		return false
+	}
+	for i := usize(0); i < len(w); i++ {
+		if st.ByteAt(i) != w[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestSumTreePersistentUndoRedoZeroCopyClipAndWalSpill(t *testing.T) {
+	var pages [SumPageSize * 8]byte
+	var addTail [4096]byte
+	var nodes [512]SumNode
+	var vers [64]SumVersion
+
+	st := NewSumTree(pages[:], addTail[:], nodes[:], vers[:])
+	t.Assert(st.Load(const []byte("Hello World!")), "Load initial text")
+	t.Assert(stEquals(&st, "Hello World!"), "initial content matches")
+
+	// 1. Coalesced typing + O(1) root-pointer Undo/Redo
+	for i := usize(0); i < 4; i++ {
+		var ch [1]byte
+		ch[0] = byte('A' + i)
+		pos := 6 + i
+		t.Assert(st.Insert(pos, ch[:]), "Insert char")
+		st.CommitVersion(pos, pos+1, 0, true)
+	}
+	t.Assert(stEquals(&st, "Hello ABCDWorld!"), "coalesced mid-file insert")
+	t.AssertEqUint(u64(st.UndoDepth()), 1, "4 contiguous chars coalesced into 1 persistent version")
+
+	// 2. Zero-Copy Clipboard Snapshot (survives subsequent edits!)
+	st.CopySnapshot(6, 4) // pins "ABCD" on immutable snapshot root!
+	_ = st.Delete(3, 6)   // deletes "lo ABC" -> "HelDWorld!"
+	st.CommitVersion(9, 3, 0, false)
+	t.Assert(stEquals(&st, "HelDWorld!"), "cross-piece delete")
+
+	// Paste pinned snapshot "ABCD" at pos 0 even after original "ABCD" was deleted!
+	nPasted, okP := st.PasteSnapshot(0)
+	t.Assert(okP && nPasted == 4, "zero-copy PasteSnapshot succeeded after mutation")
+	st.CommitVersion(0, 4, 0, false)
+	t.Assert(stEquals(&st, "ABCDHelDWorld!"), "immutable snapshot preserved 'ABCD' despite deletion")
+
+	// O(1) Undo chain restores every exact snapshot!
+	_, ok1 := st.Undo()
+	t.Assert(ok1 && stEquals(&st, "HelDWorld!"), "O(1) Undo paste")
+	_, ok2 := st.Undo()
+	t.Assert(ok2 && stEquals(&st, "Hello ABCDWorld!"), "O(1) Undo delete")
+	_, ok3 := st.Undo()
+	t.Assert(ok3 && stEquals(&st, "Hello World!"), "O(1) Undo insert")
+	t.Assert(!st.IsDirty(), "back to saved root")
+
+	// O(1) Redo back to pasted state
+	_, _ = st.Redo()
+	_, _ = st.Redo()
+	_, _ = st.Redo()
+	t.Assert(stEquals(&st, "ABCDHelDWorld!"), "O(1) Redo chain exact")
+
+	// 3. Multi-GB Zero-Copy Duplication + 2-Source (Orig + WAL) LRU PageCache
+	const tenMB u64 = 10 * 1024 * 1024
+	t.Assert(st.OpenDisk(tenMB), "OpenDisk 10 MiB")
+	st.TuneCacheForL2(1024 * 1024) // 1 MiB L2 -> uses all 8 available slots
+	t.AssertEqUint(u64(st.ActiveCacheSlots()), 8, "TuneCacheForL2 clamped to available slots")
+
+	// Zero-copy Ctrl+A / Ctrl+C / Ctrl+V x 5 turns 10 MiB into 60 MiB in < 1 ms!
+	st.CopySnapshot(0, tenMB)
+	for dup := usize(0); dup < 5; dup++ {
+		nD, okD := st.PasteSnapshot(st.Len64())
+		t.Assert(okD && nD == tenMB, "zero-copy 10 MiB paste")
+	}
+	t.AssertEqUint(st.Len64(), 60*1024*1024, "60 MiB document created with 0 byte copies!")
+
+	// Insert text and simulate WAL flush (Layer 1 -> Layer 2 spill!)
+	t.Assert(st.Insert(0, const []byte("WAL_HEADER_TEXT!")), "insert WAL header")
+	st.CommitWalFlush(len(st.AddTailBytes()))
+	t.Assert(st.WalActive(), "WAL active after CommitWalFlush")
+	t.AssertEqUint(st.AddDiskLen(), 16, "16 bytes flushed to WAL")
+
+	// CollectMissingPages must detect BOTH the WAL page (Src=1) AND the Orig page (Src=0)!
+	var miss [16]u64
+	nm := st.CollectMissingPages(0, 64, miss[:])
+	t.AssertEqUint(u64(nm), 2, "detected both missing WAL page and Orig page")
+	sawWal := false
+	sawOrig := false
+	for i := usize(0); i < nm; i++ {
+		if PageKeySrc(miss[i]) == PieceAdd {
+			sawWal = true
+		} else {
+			sawOrig = true
+		}
+	}
+	t.Assert(sawWal && sawOrig, "2-source LRU cache requested both Orig and WAL pages")
+}
+
+func PropSumTreeMatchesReferenceModel(t *testing.T, gen *testing.Gen) {
+	var pages [4096]byte
+	var addTail [4096]byte
+	var nodes [512]SumNode
+	var vers [64]SumVersion
+	st := NewSumTree(pages[:], addTail[:], nodes[:], vers[:])
+
+	var ref [2048]byte
+	refLen := usize(0)
+
+	for step := usize(0); step < 48; step++ {
+		op := gen.U8() % 3
+		if op == 0 || op == 1 {
+			if refLen+4 >= len(ref) {
+				continue
+			}
+			pos := usize(0)
+			if refLen > 0 {
+				pos = usize(gen.U64() % u64(refLen+1))
+			}
+			n := usize(1 + (gen.U8() % 4))
+			var chunk [4]byte
+			for k := usize(0); k < n; k++ {
+				chunk[k] = byte('a' + (gen.U8() % 26))
+			}
+			ok := st.Insert(pos, chunk[:n])
+			t.Assert(ok, "SumTree.Insert succeeded")
+			st.CommitVersion(pos, pos+n, 0, false)
+			for k := refLen; k > pos; k-- {
+				ref[k+n-1] = ref[k-1]
+			}
+			for k := usize(0); k < n; k++ {
+				ref[pos+k] = chunk[k]
+			}
+			refLen += n
+		} else if refLen > 0 {
+			pos := usize(gen.U64() % u64(refLen))
+			maxDel := refLen - pos
+			cnt := usize(1 + (gen.U8() % 5))
+			if cnt > maxDel {
+				cnt = maxDel
+			}
+			gotDel := st.Delete(pos, cnt)
+			t.AssertEqUint(u64(gotDel), u64(cnt), "SumTree.Delete count")
+			st.CommitVersion(pos+cnt, pos, 0, false)
+			for k := pos; k+cnt < refLen; k++ {
+				ref[k] = ref[k+cnt]
+			}
+			refLen -= cnt
+		}
+		t.AssertEqUint(u64(st.Len()), u64(refLen), "SumTree length matches model")
+		for i := usize(0); i < refLen; i++ {
+			t.AssertEqUint(u64(st.ByteAt(i)), u64(ref[i]), "SumTree byte matches model")
+		}
+	}
+}

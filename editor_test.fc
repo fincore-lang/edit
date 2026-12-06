@@ -1,13 +1,16 @@
 package main
 
 import (
+	"std/fuzzy"
+	"std/strings"
 	"std/testing"
 	"github.com/fincore-lang/edit/buffer"
+	"github.com/fincore-lang/edit/core"
 	"github.com/fincore-lang/edit/input"
 	"github.com/fincore-lang/edit/lsp"
 )
 
-func feedBytes(ed *Editor, raw const []byte) {
+func feedBytes(ed *core.Editor, raw const []byte) {
 	pos := usize(0)
 	for step := usize(0); step < len(raw) && pos < len(raw); step++ {
 		ev, consumed := input.ParseNext(raw[pos:])
@@ -19,7 +22,7 @@ func feedBytes(ed *Editor, raw const []byte) {
 	}
 }
 
-func edTextEq(ed *Editor, want string) bool {
+func edTextEq(ed *core.Editor, want string) bool {
 	w := const []byte(want)
 	if ed.Buf.Len() != len(w) {
 		return false
@@ -32,41 +35,20 @@ func edTextEq(ed *Editor, want string) bool {
 	return true
 }
 
-func containsBytes(hay const []byte, needle string) bool {
-	nd := const []byte(needle)
-	if len(nd) == 0 || len(nd) > len(hay) {
-		return false
-	}
-	lim := len(hay) - len(nd) + 1
-	for i := usize(0); i < lim; i++ {
-		ok := true
-		for j := usize(0); j < len(nd); j++ {
-			if hay[i+j] != nd[j] {
-				ok = false
-				break
-			}
-		}
-		if ok {
-			return true
-		}
-	}
-	return false
-}
-
 func TestEditorEndToEndTypingAutoIndentSelectionUndoSearchAndRender(t *testing.T) {
 	var textRaw [4096]byte
-	var lineRaw [256]u32
-	var undoOps [256]buffer.UndoOp
-	var undoPay [4096]byte
+	var addRaw [4096]byte
+	var nodes [128]buffer.SumNode
+	var versions [64]buffer.SumVersion
+	var lineRaw [1024]byte
 	var clipRaw [1024]byte
 	var frameBuf [16384]byte
+	var lspSyms lsp.SymbolList
 
-	ed := Editor{
-		Buf:     buffer.NewGapBuf(textRaw[:]),
-		Lines:   buffer.NewLineIndex(lineRaw[:]),
-		Hist:    buffer.NewHistory(undoOps[:], undoPay[:]),
-		ClipBuf: clipRaw[:],
-	}
+	var ed core.Editor
+	ed.Buf = buffer.NewSumTree(textRaw[:], addRaw[:], nodes[:], versions[:])
+	ed.Lines = buffer.NewLineIndex(lineRaw[:])
+	ed.ClipBuf = clipRaw[:]
 	ed.InitDefaults(24, 80)
 	ed.SetFileName(const []byte("demo.fc"))
 
@@ -112,41 +94,41 @@ func TestEditorEndToEndTypingAutoIndentSelectionUndoSearchAndRender(t *testing.T
 	var pm lsp.ParsedMsg
 	lsp.ParseMessage(
 		const []byte("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///demo.fc\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":10}},\"severity\":1,\"code\":\"E2001\",\"message\":\"bad return\"}]}}"),
-		0, 0, &ed.Diags, &pm,
+		0, 0, 0, 0, &ed.Diags, &ed.Refs, &lspSyms, &pm,
 	)
 	ed.ApplyLspMsg(&pm)
 	ed.JumpDiagnostic(1)
 	lsp.ParseMessage(
 		const []byte("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"func main() u64\"}}}"),
-		5, 0, &ed.Diags, &pm,
+		5, 0, 0, 0, &ed.Diags, &ed.Refs, &lspSyms, &pm,
 	)
 	ed.ApplyLspMsg(&pm)
 
 	nFrame := ed.Render(frameBuf[:])
 	t.Assert(nFrame > 100, "non-empty ANSI frame")
-	t.Assert(containsBytes(frameBuf[:nFrame], "\x1b[?2026h"), "sync output begin")
-	t.Assert(containsBytes(frameBuf[:nFrame], "\x1b[?2026l"), "sync output end")
-	t.Assert(containsBytes(frameBuf[:nFrame], "demo.fc [+]"), "status bar shows filename + dirty flag")
-	t.Assert(containsBytes(frameBuf[:nFrame], "FinCore"), "status bar shows FinCore language badge")
-	t.Assert(containsBytes(frameBuf[:nFrame], "LSP 1E 0W"), "status bar shows live LSP diagnostic counts")
-	t.Assert(containsBytes(frameBuf[:nFrame], "+- Hover"), "floating LSP hover popup rendered")
-	t.Assert(containsBytes(frameBuf[:nFrame], "E2001: bad return"), "bottom bar shows current-line diagnostic")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "\x1b[?2026h"), "sync output begin")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "\x1b[?2026l"), "sync output end")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "demo.fc [+]"), "status bar shows filename + dirty flag")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "FinCore"), "status bar shows FinCore language badge")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "LSP 1E 0W"), "status bar shows live LSP diagnostic counts")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "+- Hover"), "floating LSP hover popup rendered")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "E2001: bad return"), "bottom bar shows current-line diagnostic")
 }
 
 func TestDefinitionJumpCentersViewport(t *testing.T) {
 	var textRaw [4096]byte
-	var lineRaw [256]u32
-	var undoOps [64]buffer.UndoOp
-	var undoPay [512]byte
+	var addRaw [4096]byte
+	var nodes [128]buffer.SumNode
+	var versions [64]buffer.SumVersion
+	var lineRaw [1024]byte
 	var clipRaw [256]byte
 	var frameBuf [16384]byte
+	var lspSyms lsp.SymbolList
 
-	ed := Editor{
-		Buf:     buffer.NewGapBuf(textRaw[:]),
-		Lines:   buffer.NewLineIndex(lineRaw[:]),
-		Hist:    buffer.NewHistory(undoOps[:], undoPay[:]),
-		ClipBuf: clipRaw[:],
-	}
+	var ed core.Editor
+	ed.Buf = buffer.NewSumTree(textRaw[:], addRaw[:], nodes[:], versions[:])
+	ed.Lines = buffer.NewLineIndex(lineRaw[:])
+	ed.ClipBuf = clipRaw[:]
 	// 24 rows total => 22 text rows, half = 11
 	ed.InitDefaults(24, 80)
 	ed.SetFileName(const []byte("big.fc"))
@@ -158,14 +140,14 @@ func TestDefinitionJumpCentersViewport(t *testing.T) {
 		pos += formatTo(src[pos:], "line_%d()\n", u64(i))
 	}
 	_ = ed.Buf.Load(src[:pos])
-	ed.Lines.Sync(&ed.Buf)
+	ed.Lines.SyncST(&ed.Buf)
 	ed.LspActive = true
 
 	// 1. Definition jump to line 50 (0-based) should center it at ScrollRow = 50 - 11 = 39
 	var pm lsp.ParsedMsg
 	lsp.ParseMessage(
 		const []byte("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"uri\":\"file:///big.fc\",\"range\":{\"start\":{\"line\":50,\"character\":2},\"end\":{\"line\":50,\"character\":6}}}}"),
-		0, 7, &ed.Diags, &pm,
+		0, 7, 0, 0, &ed.Diags, &ed.Refs, &lspSyms, &pm,
 	)
 	ed.ApplyLspMsg(&pm)
 	t.AssertEqUint(u64(ed.ScrollRow), 39, "definition at line 50 centers at ScrollRow=39")
@@ -175,7 +157,7 @@ func TestDefinitionJumpCentersViewport(t *testing.T) {
 	// 2. Definition near top (line 4) clamps ScrollRow to 0
 	lsp.ParseMessage(
 		const []byte("{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"uri\":\"file:///big.fc\",\"range\":{\"start\":{\"line\":4,\"character\":0},\"end\":{\"line\":4,\"character\":4}}}}"),
-		0, 8, &ed.Diags, &pm,
+		0, 8, 0, 0, &ed.Diags, &ed.Refs, &lspSyms, &pm,
 	)
 	ed.ApplyLspMsg(&pm)
 	t.AssertEqUint(u64(ed.ScrollRow), 0, "definition near top clamps ScrollRow=0")
@@ -183,8 +165,570 @@ func TestDefinitionJumpCentersViewport(t *testing.T) {
 	// 3. Definition near bottom (line 94 of 101 lines) clamps to maxScroll = 101 - 22 = 79
 	lsp.ParseMessage(
 		const []byte("{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"uri\":\"file:///big.fc\",\"range\":{\"start\":{\"line\":94,\"character\":0},\"end\":{\"line\":94,\"character\":4}}}}"),
-		0, 9, &ed.Diags, &pm,
+		0, 9, 0, 0, &ed.Diags, &ed.Refs, &lspSyms, &pm,
 	)
 	ed.ApplyLspMsg(&pm)
 	t.AssertEqUint(u64(ed.ScrollRow), 79, "definition near EOF clamps ScrollRow to maxScroll=79")
+
+	// 4. Find References (Alt+R) live-previews on open and Up/Down, restores on Esc, confirms on Enter!
+	ed.Cursor = 0
+	ed.ScrollRow = 0
+	feedBytes(&ed, const []byte("\x1br")) // Alt+R
+	t.Assert(ed.WantRefs, "Alt+R sets WantRefs")
+	ed.WantRefs = false
+
+	lsp.ParseMessage(
+		const []byte(`{"jsonrpc":"2.0","id":15,"result":[{"uri":"file:///big.fc","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":6}}},{"uri":"file:///big.fc","range":{"start":{"line":40,"character":0},"end":{"line":40,"character":6}}},{"uri":"file:///big.fc","range":{"start":{"line":60,"character":0},"end":{"line":60,"character":6}}}]}`),
+		0, 0, 15, 0, &ed.Diags, &ed.Refs, &lspSyms, &pm,
+	)
+	ed.ApplyLspMsg(&pm)
+	t.Assert(ed.RefsOpen && ed.Refs.Count == 3, "references picker opened with 3 items")
+	t.AssertEqUint(u64(ed.RefsSel), 1, "pre-selected first non-cursor reference (index 1, line 40)")
+	rowPre, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	t.AssertEqUint(u64(rowPre), 40, "opening picker immediately live-previews line 40")
+
+	// Render picker popup
+	nFrame := ed.Render(frameBuf[:])
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "References (3)"), "picker renders header with count")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "big.fc:41:1"), "picker renders 1-based line/col")
+
+	// Press Down -> immediately live-previews line 60 while picker stays open!
+	feedBytes(&ed, const []byte("\x1b[B"))
+	t.Assert(ed.RefsOpen, "Down keeps picker open")
+	rowLive, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	t.AssertEqUint(u64(rowLive), 60, "Down live-previews line 60 immediately")
+
+	// Press Esc -> cancels and restores original cursor (line 0, ScrollRow 0)!
+	feedBytes(&ed, const []byte("\x1b"))
+	t.Assert(!ed.RefsOpen, "Esc closes references picker")
+	rowRestored, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	t.AssertEqUint(u64(rowRestored), 0, "Esc restores original line 0")
+	t.AssertEqUint(u64(ed.ScrollRow), 0, "Esc restores original ScrollRow 0")
+
+	// Re-open, Down -> line 60, Enter -> confirms & centers at 60 - 11 = 49, JumpBack -> line 0!
+	ed.ApplyLspMsg(&pm)
+	feedBytes(&ed, const []byte("\x1b[B\r"))
+	t.Assert(!ed.RefsOpen, "Enter closes references picker")
+	rowAfter, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	t.AssertEqUint(u64(rowAfter), 60, "Enter jumped cursor to line 60")
+	t.AssertEqUint(u64(ed.ScrollRow), 49, "reference jump centered at ScrollRow=49")
+	ed.JumpBack()
+	rowBack, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	t.AssertEqUint(u64(rowBack), 0, "JumpBack returns to original line 0")
+}
+
+func TestCommandPaletteFuzzySymbolsFilesAndCommands(t *testing.T, fs FS) {
+	// 1. std/fuzzy ranking tests
+	sBase, ok1 := fuzzy.ScorePath(const []byte("prot"), const []byte("lsp/protocol.fc"))
+	sWeak, ok2 := fuzzy.ScorePath(const []byte("prot"), const []byte("render/prompt_output_test.fc"))
+	t.Assert(ok1 && ok2, "both paths match fuzzy 'prot'")
+	t.Assert(sBase > sWeak, "basename consecutive match ranks higher than scattered match")
+	_, okMiss := fuzzy.Score(const []byte("xyz"), const []byte("editor.fc"))
+	t.Assert(!okMiss, "non-subsequence does not match")
+
+	var textRaw [4096]byte
+	var addRaw [4096]byte
+	var nodes [128]buffer.SumNode
+	var versions [64]buffer.SumVersion
+	var lineRaw [1024]byte
+	var clipRaw [256]byte
+	var fileArena [32768]byte
+	var symArena [65536]byte
+	var frameBuf [24576]byte
+
+	var ed core.Editor
+	ed.Buf = buffer.NewSumTree(textRaw[:], addRaw[:], nodes[:], versions[:])
+	ed.Lines = buffer.NewLineIndex(lineRaw[:])
+	ed.ClipBuf = clipRaw[:]
+	ed.Files.Arena = fileArena[:]
+	ed.WsSymbols.Arena = symArena[:]
+	ed.InitDefaults(24, 80)
+	ed.SetFileName(const []byte("demo.fc"))
+	_ = ed.Buf.Load(const []byte(
+		"package main\n\n" +
+			"type Editor struct {\n\tx u64\n}\n\n" +
+			"func (ed *Editor) CenterCursor() {\n}\n\n" +
+			"func computeTotal() u64 {\n\treturn 42\n}\n",
+	))
+	ed.Lines.SyncST(&ed.Buf)
+	ed.Cursor = 0
+
+	// 2. Open palette with Ctrl+P (0x10) -> Commands mode
+	feedBytes(&ed, const []byte("\x10"))
+	t.Assert(ed.PalOpen, "Ctrl+P opens command palette")
+	t.Assert(ed.WantScanFiles, "opening palette requests workspace file scan")
+	t.Assert(ed.WsSymbols.Count >= 3, "instant buffer scan found Editor, CenterCursor, computeTotal")
+
+	nFrame := ed.Render(frameBuf[:])
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "Palette: Commands"), "palette header rendered")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "File: Save"), "commands list rendered")
+
+	// Fuzzy filter commands: "fref" -> "LSP: Find References"
+	feedBytes(&ed, const []byte("fref"))
+	t.Assert(ed.PalMatchCount >= 1, "fuzzy 'fref' matched Find References")
+	nFrame = ed.Render(frameBuf[:])
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "Find"), "Find References shown in palette")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "\x1b[22m"), "matched characters highlighted with bold ANSI reset")
+
+	// 3. Switch to '@' Symbols mode -> fuzzy filter "@ccr" -> CenterCursor live-previews line 6!
+	feedBytes(&ed, const []byte("\x1b")) // Esc closes
+	t.Assert(!ed.PalOpen, "Esc closes palette")
+	feedBytes(&ed, const []byte("\x10@ccr"))
+	t.Assert(ed.PalOpen && ed.PalMatchCount >= 1, "@ccr matched CenterCursor")
+	rowLive, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	t.AssertEqUint(u64(rowLive), 6, "@ccr live-previews CenterCursor on line 6")
+	nFrame = ed.Render(frameBuf[:])
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "Palette: Project Symbols (@)"), "project symbols header rendered")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "enter"), "CenterCursor shown in popup with bold match highlights")
+
+	// Esc restores original line 0
+	feedBytes(&ed, const []byte("\x1b"))
+	t.Assert(!ed.PalOpen, "Esc closes symbol palette")
+	rowOrig, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	t.AssertEqUint(u64(rowOrig), 0, "Esc restores original cursor on line 0")
+
+	// Re-open @ct -> computeTotal on line 9 -> Enter confirms & JumpBack returns to line 0
+	feedBytes(&ed, const []byte("\x10@ctot\r"))
+	t.Assert(!ed.PalOpen, "Enter confirms symbol and closes palette")
+	rowSym, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	t.AssertEqUint(u64(rowSym), 9, "Enter jumped to computeTotal on line 9")
+	ed.JumpBack()
+	rowBack2, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	t.AssertEqUint(u64(rowBack2), 0, "JumpBack returns to line 0 after symbol jump")
+
+	// 4. Real full-project workspace index via safe FS.ListDir + FS.ReadFileInto!
+	var scratch [65536]byte
+	scanWorkspaceIndex(fs, &ed, scratch[:])
+	t.Assert(ed.Files.Count >= 5, "scanWorkspaceIndex discovered workspace files via FS.ListDir")
+	t.Assert(ed.WsSymbols.Count >= 30, "scanWorkspaceIndex indexed declarations across the whole project")
+
+	// Cross-file '@' symbol search: "@ParseReferencesArray" finds symbol in lsp/protocol.fc!
+	feedBytes(&ed, const []byte("\x10@ParseReferencesArray"))
+	// Simulate main loop running scanWorkspaceIndex when WantScanFiles fires
+	if ed.WantScanFiles {
+		ed.WantScanFiles = false
+		scanWorkspaceIndex(fs, &ed, scratch[:])
+		ed.RefreshPalette()
+	}
+	t.Assert(ed.PalOpen && ed.PalMatchCount >= 1, "@ParseReferencesArray matched cross-file declaration")
+	t.Assert(ed.WantOpenFile && ed.OpenPreview, "cross-file symbol triggers live preview open")
+	t.Assert(strings.ContainsStr(ed.OpenPathBuf[:ed.OpenPathLen], "protocol.fc"), "preview target is lsp/protocol.fc")
+	nFrame = ed.Render(frameBuf[:])
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "protocol.fc:"), "palette row detail shows file:line")
+	ed.WantOpenFile = false
+	ed.OpenPreview = false
+
+	// Enter confirms cross-file jump (non-preview open with JumpStack pushed)
+	feedBytes(&ed, const []byte("\r"))
+	t.Assert(!ed.PalOpen, "Enter closes symbol palette")
+	t.Assert(ed.WantOpenFile && !ed.OpenPreview, "Enter requests non-preview open for cross-file symbol")
+	t.Assert(strings.ContainsStr(ed.OpenPathBuf[:ed.OpenPathLen], "protocol.fc"), "confirmed symbol file is protocol.fc")
+	t.Assert(ed.OpenLine > 100, "confirmed symbol line points to ParseReferencesArray")
+	ed.WantOpenFile = false
+
+	// 5. '#' Files fuzzy search
+	feedBytes(&ed, const []byte("\x10#prot"))
+	t.Assert(ed.PalOpen && ed.PalMatchCount >= 1, "#prot matched protocol.fc")
+	nFrame = ed.Render(frameBuf[:])
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "Palette: Files (#)"), "files header rendered")
+	t.Assert(strings.ContainsStr(frameBuf[:nFrame], "ocol.fc"), "protocol.fc shown in file palette with highlighted 'prot'")
+
+	// Enter opens matched file
+	feedBytes(&ed, const []byte("\r"))
+	t.Assert(!ed.PalOpen, "Enter closes file palette")
+	t.Assert(ed.WantOpenFile, "Enter on file sets WantOpenFile")
+	t.Assert(strings.ContainsStr(ed.OpenPathBuf[:ed.OpenPathLen], "protocol.fc"), "selected file is protocol.fc")
+	ed.WantOpenFile = false
+
+	// 6. ':4' Go to Line mode
+	feedBytes(&ed, const []byte("\x10:4\r"))
+	rowGoto, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	t.AssertEqUint(u64(rowGoto), 3, ":4 jumped to 0-based line 3 (line 4)")
+}
+
+func TestLargeFileWindowedModeAndSafeOpenBugs(t *testing.T, fs FS, env Env, mem Mem) {
+	// End-to-end test of Persistent 10-way SumTree + CPUID L2 Auto-Tuning + Lazy .wal Spill +
+	// Zero-Copy Multi-MB Clipboard + finc Auto-Slab (zero manual mem.Reserve!):
+	//   - Creates a 10 MiB file and a 300 KiB file
+	//   - Tunes elastic LRU cache budget via CPUID (mem.L2CacheBytes())
+	//   - Opens, searches, jumps (Ctrl+Home / Ctrl+End / Ctrl+G 50%), edits at byte 0 and 5 MiB
+	//   - Spills > 64 KiB of new edits lazily to .fincore.wal and reads them back via 2-source LRU
+	//   - Duplicates the entire 10+ MiB document to 20+ MiB in O(log N) via zero-copy Ctrl+A/C/V
+	//   - Verifies O(1) root-pointer Ctrl+Z / Ctrl+Y across 20+ MiB
+	//   - Performs streaming atomic save (Orig + WAL + AddTail -> .tmp -> FS.Rename -> WAL unlink)!
+	hugePath := "/tmp/finc_edit_huge_test.log"
+	walPath := "/tmp/finc_edit_huge_test.log.fincore.wal"
+	midPath := "/tmp/finc_edit_mid_test.txt"
+
+	// 100% static stack storage + `[auto]byte` Datalog synthesis (zero dynamic memory, zero mmap!)
+	var st core.EditorStorage
+	var genChunk [256 * 1024]byte
+
+	// Build a 10 MiB file (40 x 256 KiB chunks) via FS.WriteFile + FS.AppendFile
+	for i := usize(0); i < len(genChunk); i++ {
+		if (i & 63) == 63 {
+			genChunk[i] = '\n'
+		} else {
+			genChunk[i] = 'a'
+		}
+	}
+	t.Assert(fs.WriteFile(midPath, genChunk[:]) == nil, "write 256 KiB prefix of midPath")
+	t.Assert(fs.AppendFile(midPath, genChunk[:44*1024]) == nil, "append 44 KiB -> 300 KiB midPath")
+
+	t.Assert(fs.WriteFile(hugePath, genChunk[:]) == nil, "start 10 MiB hugePath")
+	needle := const []byte("NEEDLE_AT_9_5MB")
+	for c := usize(1); c < 40; c++ {
+		if c == 38 {
+			for k := usize(0); k < len(needle); k++ {
+				genChunk[1024+k] = needle[k]
+			}
+			t.Assert(fs.AppendFile(hugePath, genChunk[:]) == nil, "append needle chunk")
+			for k := usize(0); k < len(needle); k++ {
+				genChunk[1024+k] = 'a'
+			}
+		} else {
+			t.Assert(fs.AppendFile(hugePath, genChunk[:]) == nil, "append 256 KiB chunk")
+		}
+	}
+
+	var ed core.Editor
+	ed.Buf = buffer.NewSumTree(st.PageData[:], st.AddTail[:], st.Nodes[:], st.Versions[:])
+	hostL2 := mem.L2CacheBytes()
+	t.Assert(hostL2 >= 64*1024, "CPUID Mem.L2CacheBytes() reports valid host L2 cache >= 64 KiB")
+	ed.Buf.TuneCacheForL2(hostL2)
+	ed.Lines = buffer.NewLineIndex(st.Lines[:])
+	ed.ClipBuf = st.ClipOsc[:]
+	ed.InitDefaults(24, 80)
+
+	// Bug #1 check: opening a directory fails cleanly and leaves FileNameLen == 0
+	openInitialFile(fs, &ed, const []byte("."), 0, st.PageData[:])
+	t.AssertEqUint(u64(ed.FileNameLen), 0, "failed open leaves FileName empty so Ctrl+S cannot clobber")
+
+	// Open 10 MiB file -> instant disk-backed Persistent SumTree (0 temp files on disk!)
+	openInitialFile(fs, &ed, const []byte(hugePath), 0, st.PageData[:])
+	t.Assert(ed.LargeMode && !ed.ReadOnly, "10 MiB file opened in editable SumTree disk-backed mode")
+	t.Assert(!ed.Buf.WalActive(), "Layer 1: 0 WAL temp files created before spill threshold")
+	t.AssertEqUint(ed.Buf.Len64(), u64(10*1024*1024), "SumTree Len64 == 10 MiB")
+	t.AssertEqUint(ed.WindowOff, 0, "initial window starts at offset 0")
+
+	// Render verifies status bar shows "[ST 10.0 MB]"
+	nFrame := ed.Render(st.FrameBuf[:])
+	t.Assert(strings.ContainsStr(st.FrameBuf[:nFrame], "[ST 10.0 MB]"), "status bar shows [ST 10.0 MB]")
+
+	// Ctrl+F streaming search finds NEEDLE_AT_9_5MB across the 10 MiB file!
+	feedBytes(&ed, const []byte("\x06NEEDLE_AT_9_5MB\r"))
+	t.Assert(ed.WantLargeSearch, "Ctrl+F Enter requests streaming large-file search")
+	searchLargeFileForward(fs, &ed, st.LspScratch[:])
+	t.Assert(ed.WindowOff > 9*1024*1024, "window slid to 9.5 MiB region on match")
+	var got [15]byte
+	_ = ed.Buf.CopyRange(ed.Cursor, len(needle), got[:])
+	t.AssertEqStr(got[:], "NEEDLE_AT_9_5MB", "cursor sits directly on matched needle at 9.5 MiB")
+	feedBytes(&ed, const []byte("\x1b")) // exit search prompt
+
+	// Ctrl+Home jumps back to byte 0 of 10 MiB file!
+	feedBytes(&ed, const []byte("\x1b[1;5H"))
+	t.Assert(ed.WantLoadWindow, "Ctrl+Home requests start window")
+	ed.WantLoadWindow = false
+	t.Assert(loadLargeWindow(fs, &ed, ed.WantWindowOff, ed.WantWindowCursorOff), "loaded start window")
+	t.AssertEqUint(ed.WindowOff, 0, "Ctrl+Home returned to WindowOff 0")
+	t.AssertEqUint(u64(ed.Cursor), 0, "Ctrl+Home cursor at byte 0")
+
+	// FULL EDIT at byte 0 of 10 MiB file + O(1) root-pointer Undo/Redo!
+	feedBytes(&ed, const []byte("HDR_EDIT:"))
+	t.Assert(ed.Buf.IsDirty(), "SumTree marked dirty after edit on 10 MiB file")
+	t.AssertEqUint(ed.Buf.Len64(), u64(10*1024*1024+9), "10 MiB file grew by 9 bytes")
+	feedBytes(&ed, const []byte("\x1a")) // Ctrl+Z undo
+	t.AssertEqUint(ed.Buf.Len64(), u64(10*1024*1024), "O(1) Ctrl+Z undid edit on 10 MiB file")
+	feedBytes(&ed, const []byte("\x19")) // Ctrl+Y redo
+	t.AssertEqUint(ed.Buf.Len64(), u64(10*1024*1024+9), "O(1) Ctrl+Y redid edit on 10 MiB file")
+
+	// Ctrl+G "50%" jumps to 5 MiB (preserving our byte-0 edit!) and edits at 5 MiB too!
+	feedBytes(&ed, const []byte("\x0750%\r"))
+	t.Assert(ed.WantLoadWindow, "Ctrl+G 50% requests window load")
+	ed.WantLoadWindow = false
+	t.Assert(loadLargeWindow(fs, &ed, ed.WantWindowOff, ed.WantWindowCursorOff), "loaded 50% window")
+	midPos := u64(ed.Cursor)
+	t.Assert(midPos >= 4*1024*1024 && midPos <= 6*1024*1024, "50% jump landed near middle of 10 MiB file")
+	feedBytes(&ed, const []byte("MID_EDIT:"))
+	t.AssertEqUint(ed.Buf.Len64(), u64(10*1024*1024+18), "both byte-0 and 5 MiB edits coexist in SumTree")
+
+	// Layer 2 Lazy .wal Spill via `std/wal.Flush`!
+	var walChunk [8192]byte
+	for i := usize(0); i < len(walChunk); i++ {
+		if (i & 63) == 63 {
+			walChunk[i] = '\n'
+		} else {
+			walChunk[i] = 'W'
+		}
+	}
+	walSig := const []byte("WAL_SPILLED_OK:")
+	for k := usize(0); k < len(walSig); k++ {
+		walChunk[k] = walSig[k]
+	}
+	walTotalInserted := u64(0)
+	chunksToSpill := (len(st.AddTail) / len(walChunk)) + 2
+	for c := usize(0); c < chunksToSpill; c++ {
+		t.Assert(ed.Buf.Insert(0, walChunk[:]), "insert 8 KiB chunk to trigger lazy WAL spill")
+		walTotalInserted += u64(len(walChunk))
+		if ed.Buf.WantWalFlush() {
+			t.Assert(flushWalIfNeeded(fs, &ed), "flushWalIfNeeded appended RAM tail to .fincore.wal")
+		}
+	}
+	ed.Buf.CommitVersion(0, 0, 0, false)
+	t.Assert(ed.Buf.WalActive(), "Layer 2: lazy .fincore.wal became active only after exceeding RAM add tail")
+	t.Assert(ed.Buf.AddDiskLen() > 0, "AddDiskLen > 0 bytes flushed to .fincore.wal")
+
+	// Load window at offset 0 -> `std/wal.FetchPages` reads spilled WAL pages back seamlessly!
+	t.Assert(loadLargeWindow(fs, &ed, 0, 0), "loadLargeWindow at 0 fetches spilled WAL pages")
+	var walVerify [15]byte
+	_ = ed.Buf.CopyRange64(0, 15, walVerify[:])
+	t.AssertEqStr(walVerify[:], "WAL_SPILLED_OK:", "2-source LRU cache reads spilled WAL bytes accurately")
+	nFrame = ed.Render(st.FrameBuf[:])
+	t.Assert(strings.ContainsStr(st.FrameBuf[:nFrame], "[WAL "), "status bar upgrades badge to [WAL ...] when spill active")
+
+	// Zero-Copy Multi-MB Clipboard: Ctrl+A -> Ctrl+C -> Ctrl+V duplicates entire 10+ MiB doc to 20+ MiB!
+	singleLen := ed.Buf.Len64()
+	t.AssertEqUint(singleLen, u64(10*1024*1024+18)+walTotalInserted, "exact size before zero-copy duplication")
+	feedBytes(&ed, const []byte("\x01\x03")) // Ctrl+A (select all), Ctrl+C (O(log N) CopySnapshot!)
+	t.Assert(ed.Buf.Clip.Valid && ed.Buf.Clip.Len == singleLen, "zero-copy clipboard holds entire 10+ MiB snapshot")
+	ed.HasAnchor = false
+	ed.Cursor = 0
+	feedBytes(&ed, const []byte("\x16")) // Ctrl+V (O(log N) PasteSnapshot!)
+	t.AssertEqUint(ed.Buf.Len64(), singleLen*2, "zero-copy Ctrl+V doubled 10+ MiB document to 20+ MiB!")
+
+	// O(1) root-pointer Undo / Redo across 20+ MiB!
+	feedBytes(&ed, const []byte("\x1a")) // Ctrl+Z
+	t.AssertEqUint(ed.Buf.Len64(), singleLen, "O(1) Ctrl+Z reverted 10+ MiB paste in 1 pointer swap")
+	feedBytes(&ed, const []byte("\x19")) // Ctrl+Y
+	t.AssertEqUint(ed.Buf.Len64(), singleLen*2, "O(1) Ctrl+Y restored 20+ MiB document in 1 pointer swap")
+
+	// Streaming atomic save (Ctrl+S): `std/wal.StreamCopy` + `FS.Rename` + `std/wal.Cleanup`!
+	saveEditorFile(&ed, fs, st.LspScratch[:])
+	t.Assert(!ed.Buf.IsDirty(), "SumTree clean after streaming atomic save")
+	t.Assert(!ed.Buf.WalActive(), "WAL state reset after atomic save")
+	_, walStatErr := fs.FileSize(walPath)
+	t.Assert(walStatErr != nil, ".fincore.wal unlinked in O(1) after atomic save")
+	savedSz, szErr := fs.FileSize(hugePath)
+	t.Assert(szErr == nil, "FileSize after streaming save")
+	t.AssertEqUint(savedSz, singleLen*2, "saved 20+ MiB file has exact doubled size on disk")
+
+	// Verify spilled WAL signature, HDR_EDIT, MID_EDIT, AND duplicated 2nd half persisted on disk!
+	var verifyBuf [16]byte
+	nrW, eW := fs.ReadFileAt(hugePath, 0, verifyBuf[:15])
+	t.Assert(eW == nil && nrW == 15, "read WAL header at byte 0 of saved 20+ MiB file")
+	t.AssertEqStr(verifyBuf[:15], "WAL_SPILLED_OK:", "WAL-spilled bytes persisted at byte 0")
+
+	nr0, e0 := fs.ReadFileAt(hugePath, walTotalInserted, verifyBuf[:9])
+	t.Assert(e0 == nil && nr0 == 9, "read byte-0 HDR_EDIT after WAL prefix")
+	t.AssertEqStr(verifyBuf[:9], "HDR_EDIT:", "HDR_EDIT persisted on disk")
+
+	nrM, eM := fs.ReadFileAt(hugePath, walTotalInserted+midPos, verifyBuf[:9])
+	t.Assert(eM == nil && nrM == 9, "read 5 MiB MID_EDIT from saved file")
+	t.AssertEqStr(verifyBuf[:9], "MID_EDIT:", "MID_EDIT persisted on disk")
+
+	nrDup, eDup := fs.ReadFileAt(hugePath, singleLen, verifyBuf[:15])
+	t.Assert(eDup == nil && nrDup == 15, "read duplicated 2nd copy at offset > 10 MiB")
+	t.AssertEqStr(verifyBuf[:15], "WAL_SPILLED_OK:", "zero-copy pasted 2nd half persisted identically on disk")
+
+	// Ctrl+End jumps straight to EOF of 20+ MiB file!
+	feedBytes(&ed, const []byte("\x1b[1;5F"))
+	t.Assert(ed.WantLoadWindow, "Ctrl+End requests end window")
+	ed.WantLoadWindow = false
+	t.Assert(loadLargeWindow(fs, &ed, ed.WantWindowOff, ed.WantWindowCursorOff), "loaded EOF window")
+	t.AssertEqUint(u64(ed.Lines.WinEnd()), ed.Buf.Len64(), "EOF window reaches exact 20+ MiB document length")
+
+	// Bug #2 check: openTargetFile cleanly opens 300 KiB file in editable disk-backed SumTree mode!
+	var dummyLsp lsp.Client
+	ed.OpenPathLen = core.CopyClamp(ed.OpenPathBuf[:], const []byte(midPath))
+	ed.OpenLine = 0
+	ed.OpenCol = 0
+	ed.OpenUseCursor = false
+	ed.OpenPreview = false
+	ed.WantOpenFile = true
+	openTargetFile(&ed, &dummyLsp, fs, env, st.PageData[:], st.FrameBuf[:], st.LspScratch[:], st.LspOut[:])
+	t.Assert(ed.LargeMode && !ed.ReadOnly, "300 KiB file opened in editable SumTree mode")
+	t.AssertEqUint(ed.Buf.Len64(), 300*1024, "300 KiB file exact length")
+
+	_ = fs.RemoveAll(hugePath)
+	_ = fs.RemoveAll(walPath)
+	_ = fs.RemoveAll(midPath)
+}
+
+func TestDatalogCodeGraphPaletteAndLiveMetrics(t *testing.T) {
+	var textRaw [4096]byte
+	var addRaw [4096]byte
+	var nodes [128]buffer.SumNode
+	var versions [64]buffer.SumVersion
+	var lineRaw [1024]byte
+	var clipRaw [512]byte
+	var fileArena [4096]byte
+	var symArena [8192]byte
+	var frameBuf [32768]byte
+
+	var ed core.Editor
+	ed.Buf = buffer.NewSumTree(textRaw[:], addRaw[:], nodes[:], versions[:])
+	ed.Lines = buffer.NewLineIndex(lineRaw[:])
+	ed.ClipBuf = clipRaw[:]
+	ed.Files.Arena = fileArena[:]
+	ed.WsSymbols.Arena = symArena[:]
+	ed.InitDefaults(24, 110)
+
+	// 3-file project:
+	//   app.fc (active buffer): main -> serviceHandle -> runTool(Exec), TestService -> serviceHandle, deadHelper (unreachable)
+	//   mod_a.fc & mod_b.fc: mutually recursive cross-file cycle (cycleA <-> cycleB)
+	appSrc := const []byte(
+		"package main\n" +
+			"func main() {\n" +
+			"    serviceHandle()\n" +
+			"}\n" +
+			"func serviceHandle() {\n" +
+			"    runTool()\n" +
+			"}\n" +
+			"func runTool(ex Exec) {\n" +
+			"    _ = ex\n" +
+			"}\n" +
+			"func TestService(t *testing.T) {\n" +
+			"    serviceHandle()\n" +
+			"}\n" +
+			"func deadHelper() {\n" +
+			"    x := 1\n" +
+			"    _ = x\n" +
+			"}\n",
+	)
+	modASrc := const []byte(
+		"package a\n" +
+			"func cycleA() {\n" +
+			"    cycleB()\n" +
+			"}\n",
+	)
+	modBSrc := const []byte(
+		"package b\n" +
+			"func cycleB() {\n" +
+			"    cycleA()\n" +
+			"}\n",
+	)
+
+	_ = ed.Buf.Load(appSrc)
+	ed.SetFileName(const []byte("app.fc"))
+	ed.Lines.SyncST(&ed.Buf)
+
+	_ = ed.Files.Add(const []byte("app.fc"))
+	_ = ed.Files.Add(const []byte("mod_a.fc"))
+	_ = ed.Files.Add(const []byte("mod_b.fc"))
+
+	// Extract workspace symbols and build + solve the std/datalog CodeGraph
+	core.ScanBufferWorkspaceSymbols(&ed.Buf, &ed.Lines, ed.Lang, 0, &ed.WsSymbols)
+	core.ScanBytesWorkspaceSymbols(modASrc, ed.Lang, 1, &ed.WsSymbols)
+	core.ScanBytesWorkspaceSymbols(modBSrc, ed.Lang, 2, &ed.WsSymbols)
+
+	ed.Graph.RegisterSymbols(&ed.WsSymbols)
+	core.ScanBufferCodeGraph(&ed.Buf, &ed.Lines, ed.Lang, 0, &ed.WsSymbols, &ed.Graph)
+	core.ScanBytesCodeGraph(modASrc, ed.Lang, 1, &ed.WsSymbols, &ed.Graph)
+	core.ScanBytesCodeGraph(modBSrc, ed.Lang, 2, &ed.WsSymbols, &ed.Graph)
+	ed.Graph.Solve()
+	ed.RefreshDatalogMetrics()
+
+	t.Assert(ed.Graph.Solved, "CodeGraph solved cleanly")
+	t.AssertEqUint(u64(ed.Graph.FnCount), 7, "registered all 7 functions across 3 files")
+	t.Assert(ed.Graph.Dead.Len() >= 3, "deadHelper, cycleA, cycleB are unreachable from entries")
+	t.AssertEqUint(u64(ed.Graph.CyclicFiles.Len()), 2, "TransitiveClosure + SelfLoops detected mod_a.fc <-> mod_b.fc cycle")
+	t.AssertEqUint(u64(ed.DeadLineCount), 1, "active file app.fc has exactly 1 dead function declaration line")
+	t.AssertEqUint(u64(ed.DeadLines[0]), 13, "deadHelper declaration on line 13 (0-based) marked for dimming")
+
+	// 1. Live status bar blast-radius & capability propagation while moving cursor
+	ed.JumpToLine(8) // inside runTool(ex Exec)
+	nFrame := ed.Render(frameBuf[:])
+	t.Assert(strings.Contains(frameBuf[:nFrame], const []byte("<-3c 1t Exec")), "status bar shows live blast radius + Exec capability for runTool")
+
+	ed.JumpToLine(6) // inside serviceHandle() -> inherits Exec from runTool!
+	nFrame = ed.Render(frameBuf[:])
+	t.Assert(strings.Contains(frameBuf[:nFrame], const []byte("<-2c 1t Exec")), "status bar shows transitive Exec capability & callers for serviceHandle")
+
+	// 2. Alt+K Datalog Hover when LSP is inactive (with capability provenance witness!)
+	feedBytes(&ed, const []byte("\x1bk"))
+	t.Assert(ed.HoverLen > 0, "Alt+K populates Datalog hover even when LSP is inactive")
+	t.Assert(strings.Contains(ed.HoverBuf[:ed.HoverLen], const []byte("Datalog: serviceHandle")), "Datalog hover identifies enclosing function")
+	t.Assert(strings.Contains(ed.HoverBuf[:ed.HoverLen], const []byte("via runTool")), "Datalog hover shows transitive Exec provenance witness 'via runTool'")
+
+	// 3. ApplyLspMsg(MsgHover) appends Datalog provenance onto LSP hover text
+	var hoverMsg lsp.ParsedMsg
+	hoverMsg.Kind = lsp.MsgHover
+	hoverMsg.HasVal = true
+	lspTxt := const []byte("func serviceHandle() with Exec")
+	for i := usize(0); i < len(lspTxt); i++ {
+		hoverMsg.Hover[i] = lspTxt[i]
+	}
+	hoverMsg.HoverLen = len(lspTxt)
+	ed.HoverLine = 5 // 0-based line inside serviceHandle
+	ed.ApplyLspMsg(&hoverMsg)
+	t.Assert(strings.Contains(ed.HoverBuf[:ed.HoverLen], const []byte("func serviceHandle() with Exec")), "LSP hover text preserved")
+	t.Assert(strings.Contains(ed.HoverBuf[:ed.HoverLen], const []byte("Datalog: serviceHandle")), "Datalog provenance appended to LSP hover")
+
+	// 4. Cursor inside deadHelper shows [dead] in status bar
+	ed.JumpToLine(15)
+	nFrame = ed.Render(frameBuf[:])
+	t.Assert(strings.Contains(frameBuf[:nFrame], const []byte("[dead]")), "status bar shows [dead] inside deadHelper")
+
+	// 5. Command Palette `?` Datalog mode: preset menu
+	ed.JumpToLine(2) // cursor in main
+	origCur := ed.Cursor
+	ed.OpenPalette("?")
+	t.Assert(ed.PalOpen, "palette opened in ? Datalog mode")
+	t.AssertEqUint(u64(ed.PalDLKind), u64(core.DLQueryMenu), "bare ? opens interactive Datalog preset menu")
+	t.AssertEqUint(u64(ed.PalMatchCount), 7, "preset menu lists all 7 Datalog queries")
+
+	// 6. `?impact runTool` -> prioritizes affected test TestService FIRST, then callers
+	feedBytes(&ed, const []byte("impact runTool"))
+	t.AssertEqUint(u64(ed.PalDLKind), u64(core.DLQueryImpact), "parsed ?impact query")
+	t.AssertEqUint(u64(ed.PalMatchCount), 3, "impact of runTool has 3 callers (TestService, main, serviceHandle)")
+	firstIdx := usize(ed.PalMatches[0].Index)
+	t.Assert(strings.EqualStr(ed.WsSymbols.Name(firstIdx), "TestService"), "affected test TestService ranked #1 in ?impact")
+	nFrame = ed.Render(frameBuf[:])
+	t.Assert(strings.Contains(frameBuf[:nFrame], const []byte("Datalog")), "palette popup renders Datalog header")
+
+	// Live preview moved cursor to TestService; Esc restores original cursor in main!
+	feedBytes(&ed, const []byte("\x1b"))
+	t.Assert(!ed.PalOpen, "Esc closes Datalog palette")
+	t.AssertEqUint(u64(ed.Cursor), u64(origCur), "Esc restores original cursor position after Datalog live preview")
+
+	// 7. `?dead deadH` -> filters dead code and Enter jumps to deadHelper + pushes JumpStack
+	ed.OpenPalette("?dead deadH")
+	t.AssertEqUint(u64(ed.PalDLKind), u64(core.DLQueryDead), "parsed ?dead query")
+	t.AssertEqUint(u64(ed.PalMatchCount), 1, "?dead deadH matched deadHelper")
+	feedBytes(&ed, const []byte("\r"))
+	t.Assert(!ed.PalOpen, "Enter confirms Datalog jump")
+	rowAfter, _ := ed.Lines.OffsetToRowCol(ed.Cursor)
+	t.AssertEqUint(u64(rowAfter), 13, "jumped to deadHelper line 13")
+	t.AssertEqUint(u64(ed.JumpDepth), 1, "Datalog jump pushed origin onto JumpStack")
+
+	// 8. `?cap Exec` -> lists runTool (direct) first, then serviceHandle/main/TestService (via witness)
+	ed.OpenPalette("?cap Exec")
+	t.AssertEqUint(u64(ed.PalDLKind), u64(core.DLQueryCap), "parsed ?cap Exec query")
+	t.AssertEqUint(u64(ed.PalMatchCount), 4, "4 functions transitively reach Exec (runTool, serviceHandle, main, TestService)")
+	capTop := usize(ed.PalMatches[0].Index)
+	t.Assert(strings.EqualStr(ed.WsSymbols.Name(capTop), "runTool"), "direct capability holder runTool ranked #1 in ?cap Exec")
+	nFrame = ed.Render(frameBuf[:])
+	t.Assert(strings.Contains(frameBuf[:nFrame], const []byte("->runTool")), "?cap Exec renders witness provenance ->runTool")
+	feedBytes(&ed, const []byte("\x1b"))
+
+	// 9. `?cycles` -> lists cyclic files mod_a.fc & mod_b.fc
+	ed.OpenPalette("?cycles")
+	t.AssertEqUint(u64(ed.PalDLKind), u64(core.DLQueryCycles), "parsed ?cycles query")
+	t.AssertEqUint(u64(ed.PalMatchCount), 2, "?cycles reports both cyclic files")
+	feedBytes(&ed, const []byte("\x1b"))
+
+	// 10. `?hubs` -> ranks runTool #1 with 3 transitive callers
+	ed.OpenPalette("?hubs")
+	t.AssertEqUint(u64(ed.PalDLKind), u64(core.DLQueryHubs), "parsed ?hubs query")
+	t.Assert(ed.PalMatchCount >= 2, "?hubs lists called functions")
+	hubTop := usize(ed.PalMatches[0].Index)
+	t.Assert(strings.EqualStr(ed.WsSymbols.Name(hubTop), "runTool"), "runTool ranked #1 hub")
+	t.AssertEqUint(u64(ed.PalMatches[0].Score), 3, "runTool has 3 transitive callers")
+	feedBytes(&ed, const []byte("\x1b"))
+
+	// 11. `?callees main` -> transitively reaches serviceHandle and runTool
+	ed.OpenPalette("?callees main")
+	t.AssertEqUint(u64(ed.PalDLKind), u64(core.DLQueryCallees), "parsed ?callees query")
+	t.AssertEqUint(u64(ed.PalMatchCount), 2, "main transitively calls 2 functions (serviceHandle, runTool)")
+	feedBytes(&ed, const []byte("\x1b"))
 }

@@ -1,0 +1,552 @@
+// Package core — Live, zero-allocation Datalog Code Graph & Relational Analyzer
+// built directly on `std/datalog` (100% pure, Layer-2 Total, zero heap allocations).
+//
+// Relations populated over the entire workspace:
+//   calls(caller, callee)      — call graph edges across all project files
+//   rev_calls(callee, caller)  — inverted call graph for instant upward reachability
+//   entries(f)                 — main / Test* / Prop* / Bench* / export roots
+//   tests(f)                   — Test* / Prop* functions for impact analysis
+//   dead(f)                    — stratified AntiJoin: all(f), !reachable(f)
+//   file_edges(fA, fB)         — cross-file coupling for TransitiveClosure + SelfLoops
+//   trans_caps(f)              — monotone semilattice propagation of OS capabilities + witness
+package core pure
+
+import (
+	"std/datalog"
+	"std/strings"
+	"github.com/fincore-lang/edit/buffer"
+	"github.com/fincore-lang/edit/lsp"
+	"github.com/fincore-lang/edit/syntax"
+)
+
+const (
+	MaxGraphFns   usize = 512
+	MaxGraphEdges usize = 2048
+	MaxFileEdges  usize = 256
+	MaxDeadLines  usize = 64
+
+	CapStdio  u16 = 1
+	CapFS     u16 = 2
+	CapEnv    u16 = 4
+	CapExec   u16 = 8
+	CapNet    u16 = 16
+	CapMem    u16 = 32
+	CapDiv    u16 = 64
+	CapUnsafe u16 = 128
+
+	// Datalog palette query modes (used by `?` in Command Palette)
+	DLQueryMenu    u8 = 0
+	DLQueryImpact  u8 = 1
+	DLQueryCallers u8 = 2
+	DLQueryCallees u8 = 3
+	DLQueryDead    u8 = 4
+	DLQueryHubs    u8 = 5
+	DLQueryCycles  u8 = 6
+	DLQueryCap     u8 = 7
+)
+
+// CodeGraph holds the project-wide Datalog relations and derived fixed-point facts.
+type CodeGraph struct {
+	FnCount  usize
+	SymIdx   [MaxGraphFns]u16 // maps graph fnID -> index in Editor.WsSymbols
+	NameHash [MaxGraphFns]u32 // FNV-1a hash of symbol name for fast call matching
+
+	// Base & derived std/datalog relations
+	AllFns      datalog.Unary[MaxGraphFns, u16]
+	Entries     datalog.Unary[MaxGraphFns, u16]
+	Tests       datalog.Unary[MaxGraphFns, u16]
+	Dead        datalog.Unary[MaxGraphFns, u16]
+	Calls       datalog.Binary[MaxGraphEdges, u16, u16]
+	RevCalls    datalog.Binary[MaxGraphEdges, u16, u16]
+	FileEdges   datalog.Binary[MaxFileEdges, u16, u16]
+	CyclicFiles datalog.Unary[MaxGraphFns, u16]
+
+	// Monotone capability propagation (direct + transitive via datalog.PropagateBits)
+	DirectCaps [MaxGraphFns]u16
+	TransCaps  [MaxGraphFns]u16
+
+	Solved bool
+}
+
+func fnv1aHash(s const []byte) u32 {
+	var h u32 = 2166136261
+	for i := usize(0); i < len(s); i++ {
+		h = (h ^ u32(s[i])) * 16777619
+	}
+	return h
+}
+
+func (g *CodeGraph) Reset() {
+	g.FnCount = 0
+	g.AllFns = datalog.Unary[MaxGraphFns, u16]{}
+	g.Entries = datalog.Unary[MaxGraphFns, u16]{}
+	g.Tests = datalog.Unary[MaxGraphFns, u16]{}
+	g.Dead = datalog.Unary[MaxGraphFns, u16]{}
+	g.Calls = datalog.Binary[MaxGraphEdges, u16, u16]{}
+	g.RevCalls = datalog.Binary[MaxGraphEdges, u16, u16]{}
+	g.FileEdges = datalog.Binary[MaxFileEdges, u16, u16]{}
+	g.CyclicFiles = datalog.Unary[MaxGraphFns, u16]{}
+	g.Solved = false
+}
+
+// RegisterSymbols seeds graph function/method nodes from `ws` (must be called before scanning bodies).
+func (g *CodeGraph) RegisterSymbols(ws const *WorkspaceSymbols) {
+	g.Reset()
+	for i := usize(0); i < ws.Count && g.FnCount < MaxGraphFns; i++ {
+		k := ws.Kind[i]
+		if k != lsp.SymKindFunc && k != lsp.SymKindMethod {
+			continue
+		}
+		id := u16(g.FnCount)
+		nm := ws.Name(i)
+		g.SymIdx[g.FnCount] = u16(i)
+		g.NameHash[g.FnCount] = fnv1aHash(nm)
+		g.DirectCaps[g.FnCount] = 0
+		g.TransCaps[g.FnCount] = 0
+		_ = g.AllFns.Insert(id)
+
+		if strings.EqualStr(nm, "main") ||
+			strings.HasPrefixStr(nm, "Test") ||
+			strings.HasPrefixStr(nm, "Prop") ||
+			strings.HasPrefixStr(nm, "Bench") {
+			_ = g.Entries.Insert(id)
+		}
+		if strings.HasPrefixStr(nm, "Test") || strings.HasPrefixStr(nm, "Prop") {
+			_ = g.Tests.Insert(id)
+		}
+		g.FnCount++
+	}
+}
+
+func detectLineCaps(line const []byte) u16 {
+	var caps u16 = 0
+	if strings.ContainsStr(line, "Stdio") {
+		caps |= CapStdio
+	}
+	if strings.ContainsStr(line, " FS") || strings.ContainsStr(line, ",FS") || strings.ContainsStr(line, "(FS") {
+		caps |= CapFS
+	}
+	if strings.ContainsStr(line, " Env") || strings.ContainsStr(line, ",Env") || strings.ContainsStr(line, "(Env") {
+		caps |= CapEnv
+	}
+	if strings.ContainsStr(line, " Exec") || strings.ContainsStr(line, ",Exec") || strings.ContainsStr(line, "(Exec") {
+		caps |= CapExec
+	}
+	if strings.ContainsStr(line, " Net") || strings.ContainsStr(line, ",Net") || strings.ContainsStr(line, "(Net") {
+		caps |= CapNet
+	}
+	if strings.ContainsStr(line, " Mem") || strings.ContainsStr(line, ",Mem") || strings.ContainsStr(line, "(Mem") {
+		caps |= CapMem
+	}
+	if strings.ContainsStr(line, "with Div") || strings.ContainsStr(line, ", Div") {
+		caps |= CapDiv
+	}
+	if strings.ContainsStr(line, "unsafe") || strings.ContainsStr(line, "Unsafe") {
+		caps |= CapUnsafe
+	}
+	return caps
+}
+
+func (g const *CodeGraph) lookupFnByName(ws const *WorkspaceSymbols, name const []byte, preferFile u16) (u16, bool) {
+	if len(name) < 2 {
+		return 0, false
+	}
+	h := fnv1aHash(name)
+	found := false
+	var best u16 = 0
+	for i := usize(0); i < g.FnCount; i++ {
+		if g.NameHash[i] != h {
+			continue
+		}
+		si := usize(g.SymIdx[i])
+		if strings.Equal(ws.Name(si), name) {
+			if ws.FileIdx[si] == preferFile {
+				return u16(i), true
+			}
+			if !found {
+				best = u16(i)
+				found = true
+			}
+		}
+	}
+	return best, found
+}
+
+func (g *CodeGraph) scanBodyLineCalls(ws const *WorkspaceSymbols, callerID u16, callerFile u16, line const []byte) {
+	n := len(line)
+	inStr := false
+	var quote byte = 0
+	pos := usize(0)
+	for outer := usize(0); outer < n; outer++ {
+		if pos >= n {
+			break
+		}
+		c := line[pos]
+		if inStr {
+			if c == '\\' && pos+1 < n {
+				pos += 2
+				continue
+			}
+			if c == quote {
+				inStr = false
+			}
+			pos++
+			continue
+		}
+		if c == '/' && pos+1 < n && line[pos+1] == '/' {
+			break
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			inStr = true
+			quote = c
+			pos++
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+			start := pos
+			pos++
+			for step := usize(0); step < n; step++ {
+				if pos >= n || !palIsIdentChar(line[pos]) {
+					break
+				}
+				pos++
+			}
+			end := pos
+			// Check if followed by '(' (skip optional `[T]` generic args)
+			p := end
+			if p < n && line[p] == '[' {
+				depth := usize(1)
+				p++
+				for step := usize(0); step < n; step++ {
+					if p >= n || depth == 0 {
+						break
+					}
+					if line[p] == '[' {
+						depth++
+					} else if line[p] == ']' {
+						depth--
+					}
+					p++
+				}
+			}
+			if p < n && line[p] == '(' {
+				ident := line[start:end]
+				if calleeID, ok := g.lookupFnByName(ws, ident, callerFile); ok && calleeID != callerID {
+					_ = g.Calls.Insert(callerID, calleeID)
+					_ = g.RevCalls.Insert(calleeID, callerID)
+					calleeFile := ws.FileIdx[usize(g.SymIdx[usize(calleeID)])]
+					if calleeFile != callerFile && callerFile != CurBufFileIdx && calleeFile != CurBufFileIdx {
+						_ = g.FileEdges.Insert(callerFile, calleeFile)
+					}
+				}
+			}
+			continue
+		}
+		pos++
+	}
+}
+
+// findFnAtLine finds the graph fnID declared on exact (fileIdx, row), if any.
+func (g const *CodeGraph) findFnAtLine(ws const *WorkspaceSymbols, fileIdx u16, row usize) (u16, bool) {
+	for i := usize(0); i < g.FnCount; i++ {
+		si := usize(g.SymIdx[i])
+		if ws.FileIdx[si] == fileIdx && usize(ws.Line[si]) == row {
+			return u16(i), true
+		}
+	}
+	return 0, false
+}
+
+// ScanBufferCodeGraph extracts call edges & direct capability signatures from the live SumTree.
+func ScanBufferCodeGraph(buf *buffer.SumTree, lines *buffer.LineIndex, lang u8, fileIdx u16, ws const *WorkspaceSymbols, g *CodeGraph) {
+	if lang == syntax.LangPlain || g.FnCount == 0 {
+		return
+	}
+	lines.SyncST(buf)
+	total := lines.LineCount()
+	var lineBuf [256]byte
+	hasCur := false
+	var curFn u16 = 0
+
+	for row := usize(0); row < total; row++ {
+		ls := lines.LineStart(row)
+		le := lines.LineEndST(buf, row)
+		ll := le - ls
+		if ll == 0 {
+			continue
+		}
+		if ll > len(lineBuf) {
+			ll = len(lineBuf)
+		}
+		n := buf.CopyRange(ls, ll, lineBuf[:ll])
+		line := lineBuf[:n]
+
+		if fnID, isDecl := g.findFnAtLine(ws, fileIdx, row); isDecl {
+			curFn = fnID
+			hasCur = true
+			g.DirectCaps[usize(curFn)] |= detectLineCaps(line)
+			if strings.HasPrefixStr(line, "export ") || strings.HasPrefixStr(line, "driver ") {
+				_ = g.Entries.Insert(curFn)
+			}
+			continue
+		}
+		if hasCur {
+			if strings.ContainsStr(line, "unsafe {") || strings.ContainsStr(line, "unsafe{") {
+				g.DirectCaps[usize(curFn)] |= CapUnsafe
+			}
+			g.scanBodyLineCalls(ws, curFn, fileIdx, line)
+		}
+	}
+}
+
+// ScanBytesCodeGraph extracts call edges & direct capability signatures from raw source file bytes.
+func ScanBytesCodeGraph(src const []byte, lang u8, fileIdx u16, ws const *WorkspaceSymbols, g *CodeGraph) {
+	if lang == syntax.LangPlain || g.FnCount == 0 {
+		return
+	}
+	n := len(src)
+	pos := usize(0)
+	row := usize(0)
+	hasCur := false
+	var curFn u16 = 0
+
+	for step := usize(0); step < 65536 && pos < n; step++ {
+		eol := pos
+		for eol < n && src[eol] != '\n' {
+			eol++
+		}
+		lineEnd := eol
+		if lineEnd > pos && src[lineEnd-1] == '\r' {
+			lineEnd--
+		}
+		if lineEnd > pos {
+			checkEnd := lineEnd
+			if checkEnd-pos > 256 {
+				checkEnd = pos + 256
+			}
+			line := src[pos:checkEnd]
+			if fnID, isDecl := g.findFnAtLine(ws, fileIdx, row); isDecl {
+				curFn = fnID
+				hasCur = true
+				g.DirectCaps[usize(curFn)] |= detectLineCaps(line)
+				if strings.HasPrefixStr(line, "export ") || strings.HasPrefixStr(line, "driver ") {
+					_ = g.Entries.Insert(curFn)
+				}
+			} else if hasCur {
+				if strings.ContainsStr(line, "unsafe {") || strings.ContainsStr(line, "unsafe{") {
+					g.DirectCaps[usize(curFn)] |= CapUnsafe
+				}
+				g.scanBodyLineCalls(ws, curFn, fileIdx, line)
+			}
+		}
+		pos = eol + 1
+		row++
+	}
+}
+
+// Solve runs the stratified std/datalog fixed points:
+//   1. reachable(F) :- entries(F). reachable(G) :- reachable(F), calls(F, G).
+//   2. dead(F)      :- all_fns(F), !reachable(F).
+//   3. file_reach   := TransitiveClosure(file_edges); cyclic_files := SelfLoops(file_reach).
+//   4. trans_caps   := monotone OR-lattice fixed point over calls(F, G).
+func (g *CodeGraph) Solve() {
+	g.Dead = datalog.Unary[MaxGraphFns, u16]{}
+	g.CyclicFiles = datalog.Unary[MaxGraphFns, u16]{}
+
+	// 1 & 2. Dead code via std/datalog ProjectReach + stratified AntiJoin!
+	if g.Entries.Len() > 0 {
+		var reach datalog.Unary[MaxGraphFns, u16]
+		_ = datalog.ProjectReach[MaxGraphFns, MaxGraphEdges, u16](&g.Entries, &g.Calls, &reach)
+		datalog.AntiJoin[MaxGraphFns, u16](&g.AllFns, &reach, &g.Dead)
+	}
+
+	// 3. Cross-file dependency cycles via std/datalog TransitiveClosure + SelfLoops!
+	if g.FileEdges.Len() > 0 {
+		var fileReach datalog.Binary[MaxFileEdges, u16, u16]
+		_ = datalog.TransitiveClosure[MaxFileEdges, u16](&g.FileEdges, &fileReach)
+		datalog.SelfLoops[MaxFileEdges, MaxGraphFns, u16](&fileReach, &g.CyclicFiles)
+	}
+
+	// 4. Capability propagation via std/datalog Flix BitOr-Lattice (PropagateBits over RevCalls!)
+	var capLat datalog.LatticeMap[MaxGraphFns, u16, u64]
+	for i := usize(0); i < g.FnCount; i++ {
+		g.TransCaps[i] = g.DirectCaps[i]
+		if g.DirectCaps[i] != 0 {
+			_ = datalog.JoinBitOr[MaxGraphFns, u16](&capLat, u16(i), u64(g.DirectCaps[i]))
+		}
+	}
+	if capLat.Len() > 0 {
+		_ = datalog.PropagateBits[MaxGraphEdges, MaxGraphFns, u16](&g.RevCalls, &capLat)
+		entries := capLat.Slice()
+		for i := usize(0); i < len(entries); i++ {
+			id := usize(entries[i].Key)
+			if id < g.FnCount {
+				g.TransCaps[id] = u16(entries[i].Val)
+			}
+		}
+	}
+	g.Solved = true
+}
+
+// FindCapWitness returns the first callee fnID along the call path through which `fnID`
+// transitively acquires `capBit` (returns (0, false) if direct or absent).
+func (g const *CodeGraph) FindCapWitness(fnID u16, capBit u16) (u16, bool) {
+	if usize(fnID) >= g.FnCount || (g.TransCaps[usize(fnID)]&capBit) == 0 || (g.DirectCaps[usize(fnID)]&capBit) != 0 {
+		return 0, false
+	}
+	// Prefer a direct callee that owns capBit directly, otherwise first callee that reaches it
+	var fallback u16 = 0
+	hasFallback := false
+	for c := usize(0); c < g.FnCount; c++ {
+		if (g.TransCaps[c]&capBit) == 0 || u16(c) == fnID {
+			continue
+		}
+		if g.Calls.Has(fnID, u16(c)) {
+			if (g.DirectCaps[c] & capBit) != 0 {
+				return u16(c), true
+			}
+			if !hasFallback {
+				fallback = u16(c)
+				hasFallback = true
+			}
+		}
+	}
+	return fallback, hasFallback
+}
+
+// EnclosingFn returns the graph fnID of the function containing `(fileIdx, row)`, if any.
+func (g const *CodeGraph) EnclosingFn(ws const *WorkspaceSymbols, fileIdx u16, row usize) (u16, bool) {
+	found := false
+	var bestID u16 = 0
+	var bestLine usize = 0
+	for i := usize(0); i < g.FnCount; i++ {
+		si := usize(g.SymIdx[i])
+		if ws.FileIdx[si] != fileIdx {
+			continue
+		}
+		ln := usize(ws.Line[si])
+		if ln <= row && (!found || ln >= bestLine) {
+			bestID = u16(i)
+			bestLine = ln
+			found = true
+		}
+	}
+	return bestID, found
+}
+
+// ComputeImpact evaluates transitive callers & affected tests of `targetFn` via std/datalog.ProjectReach.
+func (g const *CodeGraph) ComputeImpact(
+	targetFn u16,
+	outCallers *datalog.Unary[MaxGraphFns, u16],
+	outTests *datalog.Unary[MaxGraphFns, u16],
+) (usize, usize) {
+	var seed datalog.Unary[MaxGraphFns, u16]
+	_ = seed.Insert(targetFn)
+	var reach datalog.Unary[MaxGraphFns, u16]
+	_ = datalog.ProjectReach[MaxGraphFns, MaxGraphEdges, u16](&seed, &g.RevCalls, &reach)
+
+	rs := reach.Slice()
+	nCallers := usize(0)
+	nTests := usize(0)
+	for i := usize(0); i < len(rs); i++ {
+		f := rs[i]
+		if f == targetFn {
+			continue
+		}
+		if g.Tests.Has(f) {
+			_ = outTests.Insert(f)
+			nTests++
+		}
+		_ = outCallers.Insert(f)
+		nCallers++
+	}
+	return nCallers, nTests
+}
+
+// ComputeCallees evaluates all transitive callees reachable downward from `targetFn`.
+func (g const *CodeGraph) ComputeCallees(targetFn u16, out *datalog.Unary[MaxGraphFns, u16]) usize {
+	var seed datalog.Unary[MaxGraphFns, u16]
+	_ = seed.Insert(targetFn)
+	var reach datalog.Unary[MaxGraphFns, u16]
+	_ = datalog.ProjectReach[MaxGraphFns, MaxGraphEdges, u16](&seed, &g.Calls, &reach)
+	rs := reach.Slice()
+	cnt := usize(0)
+	for i := usize(0); i < len(rs); i++ {
+		if rs[i] != targetFn {
+			_ = out.Insert(rs[i])
+			cnt++
+		}
+	}
+	return cnt
+}
+
+// FormatCaps writes a compact comma-separated list of capability flags into `dst`.
+func FormatCaps(caps u16, dst []byte) usize {
+	pos := usize(0)
+	if (caps & CapUnsafe) != 0 {
+		pos = appendCapTag(dst, pos, "Unsafe")
+	}
+	if (caps & CapExec) != 0 {
+		pos = appendCapTag(dst, pos, "Exec")
+	}
+	if (caps & CapFS) != 0 {
+		pos = appendCapTag(dst, pos, "FS")
+	}
+	if (caps & CapNet) != 0 {
+		pos = appendCapTag(dst, pos, "Net")
+	}
+	if (caps & CapStdio) != 0 {
+		pos = appendCapTag(dst, pos, "Stdio")
+	}
+	if (caps & CapEnv) != 0 {
+		pos = appendCapTag(dst, pos, "Env")
+	}
+	if (caps & CapMem) != 0 {
+		pos = appendCapTag(dst, pos, "Mem")
+	}
+	if (caps & CapDiv) != 0 {
+		pos = appendCapTag(dst, pos, "Div")
+	}
+	return pos
+}
+
+func appendCapTag(dst []byte, pos usize, tag string) usize {
+	if pos > 0 && pos < len(dst) {
+		dst[pos] = ','
+		pos++
+	}
+	tb := const []byte(tag)
+	for i := usize(0); i < len(tb) && pos < len(dst); i++ {
+		dst[pos] = tb[i]
+		pos++
+	}
+	return pos
+}
+
+func ParseCapFlag(q const []byte) u16 {
+	if strings.EqualFoldStr(q, "stdio") {
+		return CapStdio
+	}
+	if strings.EqualFoldStr(q, "fs") {
+		return CapFS
+	}
+	if strings.EqualFoldStr(q, "env") {
+		return CapEnv
+	}
+	if strings.EqualFoldStr(q, "exec") {
+		return CapExec
+	}
+	if strings.EqualFoldStr(q, "net") {
+		return CapNet
+	}
+	if strings.EqualFoldStr(q, "mem") {
+		return CapMem
+	}
+	if strings.EqualFoldStr(q, "div") {
+		return CapDiv
+	}
+	if strings.EqualFoldStr(q, "unsafe") {
+		return CapUnsafe
+	}
+	return 0
+}

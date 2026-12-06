@@ -5,7 +5,9 @@
 package lsp pure
 
 import (
+	"std/core"
 	"std/json"
+	"std/strings"
 )
 
 const (
@@ -13,6 +15,19 @@ const (
 	MaxDiagMsgLen  usize = 160
 	MaxHoverLen    usize = 1024
 	MaxDefPathLen  usize = 512
+	MaxReferences  usize = 64
+	MaxRefPathLen  usize = 256
+	MaxSymbols     usize = 256
+	MaxSymNameLen  usize = 64
+
+	SymKindFunc   u8 = 1
+	SymKindMethod u8 = 2
+	SymKindStruct u8 = 3
+	SymKindEnum   u8 = 4
+	SymKindTrait  u8 = 5
+	SymKindConst  u8 = 6
+	SymKindVar    u8 = 7
+	SymKindOther  u8 = 8
 
 	SevError   u8 = 1
 	SevWarning u8 = 2
@@ -23,6 +38,8 @@ const (
 	MsgHover       u8 = 2
 	MsgDefinition  u8 = 3
 	MsgOther       u8 = 4
+	MsgReferences  u8 = 5
+	MsgSymbols     u8 = 6
 )
 
 type Diagnostic struct {
@@ -41,6 +58,31 @@ type DiagList struct {
 	Count    usize
 	ErrCount usize
 	WrnCount usize
+}
+
+type RefLocation struct {
+	Path    [MaxRefPathLen]byte
+	PathLen usize
+	Line    usize // 0-based
+	Col     usize // 0-based
+}
+
+type RefList struct {
+	Items [MaxReferences]RefLocation
+	Count usize
+}
+
+type SymbolItem struct {
+	Name    [MaxSymNameLen]byte
+	NameLen usize
+	Kind    u8
+	Line    usize // 0-based
+	Col     usize // 0-based
+}
+
+type SymbolList struct {
+	Items [MaxSymbols]SymbolItem
+	Count usize
 }
 
 type ParsedMsg struct {
@@ -101,27 +143,6 @@ func WrapFrame(body const []byte, out []byte) usize {
 	return p
 }
 
-func bytesEqCI(a const []byte, lit string) bool {
-	b := const []byte(lit)
-	if len(a) != len(b) {
-		return false
-	}
-	for i := usize(0); i < len(b); i++ {
-		ca := a[i]
-		if ca >= 'A' && ca <= 'Z' {
-			ca += 32
-		}
-		cb := b[i]
-		if cb >= 'A' && cb <= 'Z' {
-			cb += 32
-		}
-		if ca != cb {
-			return false
-		}
-	}
-	return true
-}
-
 // TryExtractFrame finds one complete LSP message in `buf`, returning
 // (bodyStart, bodyLen, totalConsumed, ok).
 func TryExtractFrame(buf const []byte) (usize, usize, usize, bool) {
@@ -151,7 +172,7 @@ func TryExtractFrame(buf const []byte) (usize, usize, usize, bool) {
 				break
 			}
 		}
-		if lineEnd >= p+15 && bytesEqCI(buf[p:p+15], "content-length:") {
+		if lineEnd >= p+15 && strings.EqualFoldStr(buf[p:p+15], "content-length:") {
 			k := p + 15
 			for s2 := usize(0); s2 < 32 && k < lineEnd; s2++ {
 				if buf[k] != ' ' && buf[k] != '\t' {
@@ -182,130 +203,234 @@ func TryExtractFrame(buf const []byte) (usize, usize, usize, bool) {
 	return bodyStart, contentLen, bodyStart + contentLen, true
 }
 
-func putJSONEscaped(dst []byte, pos usize, src const []byte) usize {
-	p := pos
-	for i := usize(0); i < len(src); i++ {
-		c := src[i]
-		if c == '"' {
-			p = putStr(dst, p, "\\\"")
-		} else if c == '\\' {
-			p = putStr(dst, p, "\\\\")
-		} else if c == '\n' {
-			p = putStr(dst, p, "\\n")
-		} else if c == '\r' {
-			p = putStr(dst, p, "\\r")
-		} else if c == '\t' {
-			p = putStr(dst, p, "\\t")
-		} else if c < 0x20 {
-			p = putStr(dst, p, " ")
-		} else if p < len(dst) {
-			dst[p] = c
-			p++
-		}
-	}
-	return p
+// JSON-RPC 2.0 / LSP wire types (pure FinCore structs, zero struct tags).
+
+type emptyObj struct{}
+
+scoped type gapText struct {
+	part1 const []byte
+	part2 const []byte
+}
+
+func (g const *gapText) MarshalJSON(w *json.Writer) {
+	w.BeginString()
+	w.WriteStringPart(g.part1)
+	w.WriteStringPart(g.part2)
+	w.EndString()
+}
+
+scoped type rpcRequest[P any] struct {
+	jsonrpc string
+	id      i64
+	method  string
+	params  P
+}
+
+scoped type rpcNotification[P any] struct {
+	jsonrpc string
+	method  string
+	params  P
+}
+
+scoped type initParams struct {
+	processId    core.Option[i64]
+	rootUri      const []byte
+	capabilities emptyObj
+}
+
+scoped type docID struct {
+	uri const []byte
+}
+
+scoped type versionedDocID struct {
+	uri     const []byte
+	version u64
+}
+
+scoped type didOpenItem struct {
+	uri        const []byte
+	languageId string
+	version    u64
+	text       gapText
+}
+
+scoped type didOpenParams struct {
+	textDocument didOpenItem
+}
+
+scoped type contentChange struct {
+	text gapText
+}
+
+scoped type didChangeParams struct {
+	textDocument   versionedDocID
+	contentChanges const []contentChange
+}
+
+scoped type didSaveParams struct {
+	textDocument docID
+}
+
+type lspPosition struct {
+	line      usize
+	character usize
+}
+
+scoped type posParams struct {
+	textDocument docID
+	position     lspPosition
+}
+
+type refContext struct {
+	includeDeclaration bool
+}
+
+scoped type refParams struct {
+	textDocument docID
+	position     lspPosition
+	context      refContext
+}
+
+func wrapJSON[T any](msg const *T, scratch []byte, out []byte) usize {
+	w := json.NewWriter(scratch)
+	json.Marshal(&w, msg)
+	return WrapFrame(w.Bytes(), out)
 }
 
 // BuildInitialize builds an LSP `initialize` request frame.
 func BuildInitialize(reqID i64, rootURI const []byte, out []byte) usize {
 	var body [1024]byte
-	p := usize(0)
-	p = putStr(body[:], p, "{\"jsonrpc\":\"2.0\",\"id\":")
-	p = putUint(body[:], p, usize(reqID))
-	p = putStr(body[:], p, ",\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":\"")
-	p = putJSONEscaped(body[:], p, rootURI)
-	p = putStr(body[:], p, "\",\"capabilities\":{}}}")
-	return WrapFrame(body[:p], out)
+	req := rpcRequest[initParams]{
+		jsonrpc: "2.0",
+		id:      reqID,
+		method:  "initialize",
+		params: initParams{
+			processId:    core.Option[i64].None,
+			rootUri:      rootURI,
+			capabilities: emptyObj{},
+		},
+	}
+	return wrapJSON(&req, body[:], out)
 }
 
 func BuildInitialized(out []byte) usize {
-	return WrapFrame(const []byte("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"), out)
+	var body [128]byte
+	msg := rpcNotification[emptyObj]{
+		jsonrpc: "2.0",
+		method:  "initialized",
+		params:  emptyObj{},
+	}
+	return wrapJSON(&msg, body[:], out)
 }
 
 // BuildDidOpen builds a `textDocument/didOpen` notification from a two-half GapBuf.
 func BuildDidOpen(uri const []byte, version u64, part1 const []byte, part2 const []byte, scratch []byte, out []byte) usize {
-	p := usize(0)
-	p = putStr(scratch, p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"")
-	p = putJSONEscaped(scratch, p, uri)
-	p = putStr(scratch, p, "\",\"languageId\":\"fincore\",\"version\":")
-	p = putUint(scratch, p, usize(version))
-	p = putStr(scratch, p, ",\"text\":\"")
-	p = putJSONEscaped(scratch, p, part1)
-	p = putJSONEscaped(scratch, p, part2)
-	p = putStr(scratch, p, "\"}}}")
-	return WrapFrame(scratch[:p], out)
+	msg := rpcNotification[didOpenParams]{
+		jsonrpc: "2.0",
+		method:  "textDocument/didOpen",
+		params: didOpenParams{
+			textDocument: didOpenItem{
+				uri:        uri,
+				languageId: "fincore",
+				version:    version,
+				text:       gapText{part1: part1, part2: part2},
+			},
+		},
+	}
+	return wrapJSON(&msg, scratch, out)
 }
 
 // BuildDidChange builds a full-sync `textDocument/didChange` notification.
 func BuildDidChange(uri const []byte, version u64, part1 const []byte, part2 const []byte, scratch []byte, out []byte) usize {
-	p := usize(0)
-	p = putStr(scratch, p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"")
-	p = putJSONEscaped(scratch, p, uri)
-	p = putStr(scratch, p, "\",\"version\":")
-	p = putUint(scratch, p, usize(version))
-	p = putStr(scratch, p, "},\"contentChanges\":[{\"text\":\"")
-	p = putJSONEscaped(scratch, p, part1)
-	p = putJSONEscaped(scratch, p, part2)
-	p = putStr(scratch, p, "\"}]}}")
-	return WrapFrame(scratch[:p], out)
+	var changes [1]contentChange
+	changes[0] = contentChange{text: gapText{part1: part1, part2: part2}}
+	msg := rpcNotification[didChangeParams]{
+		jsonrpc: "2.0",
+		method:  "textDocument/didChange",
+		params: didChangeParams{
+			textDocument:   versionedDocID{uri: uri, version: version},
+			contentChanges: changes[:],
+		},
+	}
+	return wrapJSON(&msg, scratch, out)
 }
 
 func BuildDidSave(uri const []byte, out []byte) usize {
 	var body [1024]byte
-	p := usize(0)
-	p = putStr(body[:], p, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"")
-	p = putJSONEscaped(body[:], p, uri)
-	p = putStr(body[:], p, "\"}}}")
-	return WrapFrame(body[:p], out)
+	msg := rpcNotification[didSaveParams]{
+		jsonrpc: "2.0",
+		method:  "textDocument/didSave",
+		params:  didSaveParams{textDocument: docID{uri: uri}},
+	}
+	return wrapJSON(&msg, body[:], out)
 }
 
 func BuildPosRequest(reqID i64, method string, uri const []byte, line0 usize, col0 usize, out []byte) usize {
 	var body [1024]byte
-	p := usize(0)
-	p = putStr(body[:], p, "{\"jsonrpc\":\"2.0\",\"id\":")
-	p = putUint(body[:], p, usize(reqID))
-	p = putStr(body[:], p, ",\"method\":\"")
-	p = putStr(body[:], p, method)
-	p = putStr(body[:], p, "\",\"params\":{\"textDocument\":{\"uri\":\"")
-	p = putJSONEscaped(body[:], p, uri)
-	p = putStr(body[:], p, "\"},\"position\":{\"line\":")
-	p = putUint(body[:], p, line0)
-	p = putStr(body[:], p, ",\"character\":")
-	p = putUint(body[:], p, col0)
-	p = putStr(body[:], p, "}}}")
-	return WrapFrame(body[:p], out)
+	req := rpcRequest[posParams]{
+		jsonrpc: "2.0",
+		id:      reqID,
+		method:  method,
+		params: posParams{
+			textDocument: docID{uri: uri},
+			position:     lspPosition{line: line0, character: col0},
+		},
+	}
+	return wrapJSON(&req, body[:], out)
+}
+
+func BuildReferencesRequest(reqID i64, uri const []byte, line0 usize, col0 usize, includeDecl bool, out []byte) usize {
+	var body [1024]byte
+	req := rpcRequest[refParams]{
+		jsonrpc: "2.0",
+		id:      reqID,
+		method:  "textDocument/references",
+		params: refParams{
+			textDocument: docID{uri: uri},
+			position:     lspPosition{line: line0, character: col0},
+			context:      refContext{includeDeclaration: includeDecl},
+		},
+	}
+	return wrapJSON(&req, body[:], out)
+}
+
+func BuildDocumentSymbolRequest(reqID i64, uri const []byte, out []byte) usize {
+	var body [1024]byte
+	req := rpcRequest[didSaveParams]{
+		jsonrpc: "2.0",
+		id:      reqID,
+		method:  "textDocument/documentSymbol",
+		params:  didSaveParams{textDocument: docID{uri: uri}},
+	}
+	return wrapJSON(&req, body[:], out)
 }
 
 func BuildShutdown(reqID i64, out []byte) usize {
 	var body [128]byte
-	p := usize(0)
-	p = putStr(body[:], p, "{\"jsonrpc\":\"2.0\",\"id\":")
-	p = putUint(body[:], p, usize(reqID))
-	p = putStr(body[:], p, ",\"method\":\"shutdown\",\"params\":null}")
-	return WrapFrame(body[:p], out)
+	req := rpcRequest[core.Option[i64]]{
+		jsonrpc: "2.0",
+		id:      reqID,
+		method:  "shutdown",
+		params:  core.Option[i64].None,
+	}
+	return wrapJSON(&req, body[:], out)
 }
 
 func BuildExit(out []byte) usize {
-	return WrapFrame(const []byte("{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}"), out)
-}
-
-func eqStr(a const []byte, lit string) bool {
-	b := const []byte(lit)
-	if len(a) != len(b) {
-		return false
+	var body [128]byte
+	msg := rpcNotification[core.Option[i64]]{
+		jsonrpc: "2.0",
+		method:  "exit",
+		params:  core.Option[i64].None,
 	}
-	for i := usize(0); i < len(b); i++ {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return wrapJSON(&msg, body[:], out)
 }
 
 func uriToPath(uri const []byte, dst []byte) usize {
-	src := uri
-	if len(src) >= 7 && eqStr(src[:7], "file://") {
-		src = src[7:]
+	src := strings.TrimPrefix(uri, const []byte("file://"))
+	// Windows file URI (`file:///C:/foo.fc`) -> `C:/foo.fc`
+	if len(src) >= 3 && src[0] == '/' && src[2] == ':' {
+		src = src[1:]
 	}
 	n := len(src)
 	if n > len(dst) {
@@ -322,58 +447,15 @@ func ParseDiagnosticsArray(arr const []byte, dl *DiagList) {
 	dl.Count = 0
 	dl.ErrCount = 0
 	dl.WrnCount = 0
-	n := len(arr)
-	i := usize(0)
-	for step := usize(0); step < 256 && i < n && dl.Count < MaxDiagnostics; step++ {
-		// Find next '{' at array top level
-		objStart := n
-		for s2 := usize(0); s2 < n && i < n; s2++ {
-			if arr[i] == '{' {
-				objStart = i
-				break
-			}
-			i++
-		}
-		if objStart >= n {
+	it := json.NewArrayIter(arr)
+	for step := usize(0); step < 256 && dl.Count < MaxDiagnostics; step++ {
+		obj, ok := it.Next()
+		if !ok {
 			break
 		}
-		// Match balanced braces skipping JSON strings
-		depth := usize(0)
-		inStr := false
-		objEnd := n
-		for s3 := usize(0); s3 < n && i < n; s3++ {
-			c := arr[i]
-			if inStr {
-				if c == '\\' && i+1 < n {
-					i += 2
-					continue
-				}
-				if c == '"' {
-					inStr = false
-				}
-				i++
-				continue
-			}
-			if c == '"' {
-				inStr = true
-			} else if c == '{' {
-				depth++
-			} else if c == '}' {
-				if depth > 0 {
-					depth--
-				}
-				if depth == 0 {
-					objEnd = i + 1
-					i++
-					break
-				}
-			}
-			i++
+		if len(obj) == 0 || obj[0] != '{' {
+			continue
 		}
-		if objEnd > n || objEnd <= objStart {
-			break
-		}
-		obj := arr[objStart:objEnd]
 		var d Diagnostic
 		d.Severity = SevError
 		if sev, ok := json.GetUint(obj, "severity"); ok && sev >= 1 && sev <= 3 {
@@ -415,8 +497,122 @@ func ParseDiagnosticsArray(arr const []byte, dl *DiagList) {
 	}
 }
 
+// ParseReferencesArray parses a `textDocument/references` JSON array of Locations into `rl`.
+func ParseReferencesArray(arr const []byte, rl *RefList) {
+	rl.Count = 0
+	it := json.NewArrayIter(arr)
+	for step := usize(0); step < 256 && rl.Count < MaxReferences; step++ {
+		obj, ok := it.Next()
+		if !ok {
+			break
+		}
+		if len(obj) == 0 || obj[0] != '{' {
+			continue
+		}
+		rawUri, uok := json.GetString(obj, "uri")
+		if !uok {
+			continue
+		}
+		var ubuf [MaxRefPathLen + 16]byte
+		ul := json.UnescapeInto(ubuf[:], rawUri)
+		var loc RefLocation
+		loc.PathLen = uriToPath(ubuf[:ul], loc.Path[:])
+		if rng, gok := json.GetRaw(obj, "range"); gok {
+			if st, sok := json.GetRaw(rng, "start"); sok {
+				if ln, lok := json.GetUint(st, "line"); lok {
+					loc.Line = usize(ln)
+				}
+				if ch, cok := json.GetUint(st, "character"); cok {
+					loc.Col = usize(ch)
+				}
+			}
+		}
+		if loc.PathLen > 0 {
+			rl.Items[rl.Count] = loc
+			rl.Count++
+		}
+	}
+}
+
+func mapLspSymKind(k i64) u8 {
+	if k == 12 {
+		return SymKindFunc
+	}
+	if k == 6 {
+		return SymKindMethod
+	}
+	if k == 23 || k == 5 {
+		return SymKindStruct
+	}
+	if k == 10 {
+		return SymKindEnum
+	}
+	if k == 11 {
+		return SymKindTrait
+	}
+	if k == 14 {
+		return SymKindConst
+	}
+	if k == 13 {
+		return SymKindVar
+	}
+	return SymKindOther
+}
+
+// ParseDocumentSymbolsArray parses a `textDocument/documentSymbol` JSON array of SymbolInformation into `sl`.
+func ParseDocumentSymbolsArray(arr const []byte, sl *SymbolList) {
+	sl.Count = 0
+	it := json.NewArrayIter(arr)
+	for step := usize(0); step < 512 && sl.Count < MaxSymbols; step++ {
+		obj, ok := it.Next()
+		if !ok {
+			break
+		}
+		if len(obj) == 0 || obj[0] != '{' {
+			continue
+		}
+		rawName, nok := json.GetString(obj, "name")
+		if !nok || len(rawName) == 0 {
+			continue
+		}
+		var sym SymbolItem
+		sym.NameLen = json.UnescapeInto(sym.Name[:], rawName)
+		if sym.NameLen == 0 {
+			continue
+		}
+		sym.Kind = SymKindOther
+		if kv, kok := json.GetInt(obj, "kind"); kok {
+			sym.Kind = mapLspSymKind(kv)
+		}
+		// Supports both SymbolInformation (`location.range.start`) and DocumentSymbol (`selectionRange.start` / `range.start`)
+		if loc, lok := json.GetRaw(obj, "location"); lok {
+			if rng, gok := json.GetRaw(loc, "range"); gok {
+				if st, sok := json.GetRaw(rng, "start"); sok {
+					if ln, lnok := json.GetUint(st, "line"); lnok {
+						sym.Line = usize(ln)
+					}
+					if ch, cok := json.GetUint(st, "character"); cok {
+						sym.Col = usize(ch)
+					}
+				}
+			}
+		} else if rng, gok := json.GetRaw(obj, "selectionRange"); gok {
+			if st, sok := json.GetRaw(rng, "start"); sok {
+				if ln, lnok := json.GetUint(st, "line"); lnok {
+					sym.Line = usize(ln)
+				}
+				if ch, cok := json.GetUint(st, "character"); cok {
+					sym.Col = usize(ch)
+				}
+			}
+		}
+		sl.Items[sl.Count] = sym
+		sl.Count++
+	}
+}
+
 // ParseMessage decodes an incoming JSON-RPC message from `finc lsp`.
-func ParseMessage(body const []byte, hoverReqID i64, defReqID i64, dl *DiagList, out *ParsedMsg) {
+func ParseMessage(body const []byte, hoverReqID i64, defReqID i64, refsReqID i64, symsReqID i64, dl *DiagList, rl *RefList, sl *SymbolList, out *ParsedMsg) {
 	out.Kind = MsgOther
 	out.ReqID = 0
 	out.HasVal = false
@@ -426,7 +622,7 @@ func ParseMessage(body const []byte, hoverReqID i64, defReqID i64, dl *DiagList,
 	out.DefCol = 0
 
 	if meth, ok := json.GetString(body, "method"); ok {
-		if eqStr(meth, "textDocument/publishDiagnostics") {
+		if strings.EqualStr(meth, "textDocument/publishDiagnostics") {
 			out.Kind = MsgDiagnostics
 			if params, pok := json.GetRaw(body, "params"); pok {
 				if arr, aok := json.GetRaw(params, "diagnostics"); aok {
@@ -473,6 +669,24 @@ func ParseMessage(body const []byte, hoverReqID i64, defReqID i64, dl *DiagList,
 					}
 					out.HasVal = out.DefPathLen > 0
 				}
+			}
+			return
+		}
+		if id == refsReqID && refsReqID != 0 {
+			out.Kind = MsgReferences
+			rl.Count = 0
+			if rok && len(res) > 0 && res[0] == '[' {
+				ParseReferencesArray(res, rl)
+				out.HasVal = rl.Count > 0
+			}
+			return
+		}
+		if id == symsReqID && symsReqID != 0 {
+			out.Kind = MsgSymbols
+			sl.Count = 0
+			if rok && len(res) > 0 && res[0] == '[' {
+				ParseDocumentSymbolsArray(res, sl)
+				out.HasVal = sl.Count > 0
 			}
 			return
 		}

@@ -1,142 +1,107 @@
-// Package lsp — Zero-libc Linux child-process transport for `finc lsp` over
-// raw Linux syscalls (`pipe2`, `fork`, `dup2`, `execve`, `getcwd`, `access`,
-// non-blocking `read`/`write`, `kill`, `wait4`).
-package lsp on linux with Env, Syscall, Div, Unsafe
-
-const (
-	SysRead     u64 = 0
-	SysWrite    u64 = 1
-	SysClose    u64 = 3
-	SysPoll     u64 = 7
-	SysDup2     u64 = 33
-	SysFork     u64 = 57
-	SysExecve   u64 = 59
-	SysExit     u64 = 60
-	SysWait4    u64 = 61
-	SysKill     u64 = 62
-	SysFcntl    u64 = 72
-	SysGetcwd   u64 = 79
-	SysReadlink u64 = 89
-	SysAccess   u64 = 21
-	SysPipe2    u64 = 293
-
-	FSetFl      u64 = 4
-	ONonBlock   u64 = 0x800
-	OCloexec    u64 = 0x80000
-	XOk         u64 = 1
-	SigTerm     u64 = 15
-	ErrIntr     i64 = 4
-	ErrAgain    i64 = 11
-)
+// Package lsp — 100% safe child-process transport for `finc lsp` built on
+// FinCore's `FS`, `Env`, and `Exec`/`Proc` capabilities (zero `unsafe`, zero `Syscall`).
+package lsp with FS, Env, Exec
 
 type Client struct {
 	Active     bool
-	Pid        i64
-	InFD       i32 // write end -> child stdin
-	OutFD      i32 // read end  <- child stdout
+	proc       Proc
 	NextID     i64
 	DocVersion u64
 	HoverReqID i64
 	DefReqID   i64
+	RefsReqID  i64
+	SymsReqID  i64
 
 	URI    [600]byte
 	URILen usize
 
-	RxBuf [65536]byte
+	RxBuf [auto]byte
 	RxLen usize
 }
 
-func makeCPath(dst []byte, src const []byte) bool {
-	if len(src) == 0 || len(src)+1 > len(dst) {
+func isRegularFile(fs FS, path const []byte) bool {
+	if len(path) == 0 {
 		return false
 	}
-	for i := usize(0); i < len(src); i++ {
-		dst[i] = src[i]
-	}
-	dst[len(src)] = 0
-	return true
+	p := string(path)
+	return fs.Exists(p) && !fs.IsDir(p)
 }
 
-func isExecutable(sys Syscall, path const []byte) bool with Unsafe {
-	var cpath [512]byte
-	if !makeCPath(cpath[:], path) {
-		return false
+func tryFincCandidate(fs FS, dir const []byte, out []byte) (usize, bool) {
+	var cand [512]byte
+	cp := putBytes(cand[:], 0, dir)
+	if cp > 0 && cand[cp-1] != '/' && cand[cp-1] != '\\' {
+		cp = putStr(cand[:], cp, "/")
 	}
-	var ret i64 = 0
-	unsafe {
-		ret = sys.Raw6(SysAccess, ptrAddr(&cpath[0]), XOk, 0, 0, 0, 0)
+	base := cp
+	cp = putStr(cand[:], base, "finc")
+	if isRegularFile(fs, cand[:cp]) {
+		return putBytes(out, 0, cand[:cp]), true
 	}
-	return ret == 0
+	cp = putStr(cand[:], base, "finc.exe")
+	if isRegularFile(fs, cand[:cp]) {
+		return putBytes(out, 0, cand[:cp]), true
+	}
+	return 0, false
 }
 
-// FindFincBinary locates `finc` in explicit override, relative to `/proc/self/exe`,
-// workspace dirs, or $PATH.
-func FindFincBinary(sys Syscall, env Env, overridePath const []byte, out []byte) (usize, bool) with Unsafe {
-	if len(overridePath) > 0 && isExecutable(sys, overridePath) {
-		n := putBytes(out, 0, overridePath)
+// FindFincBinary locates `finc` (or `finc.exe` on Windows) in explicit override,
+// workspace dirs, sibling of the running `edit` executable (`env.Arg(0)`), or `$PATH`.
+func FindFincBinary(fs FS, env Env, overridePath const []byte, out []byte) (usize, bool) {
+	if len(overridePath) > 0 && isRegularFile(fs, overridePath) {
+		return putBytes(out, 0, overridePath), true
+	}
+	// Check workspace relative locations (both POSIX and Windows `.exe`)
+	if n, ok := tryFincCandidate(fs, const []byte("./bin"), out); ok {
 		return n, true
 	}
-	// Check workspace relative locations
-	if isExecutable(sys, const []byte("./bin/finc")) {
-		return putBytes(out, 0, const []byte("./bin/finc")), true
+	if n, ok := tryFincCandidate(fs, const []byte("../finc/bin"), out); ok {
+		return n, true
 	}
-	if isExecutable(sys, const []byte("../finc/bin/finc")) {
-		return putBytes(out, 0, const []byte("../finc/bin/finc")), true
+	if n, ok := tryFincCandidate(fs, const []byte("./finc/bin"), out); ok {
+		return n, true
 	}
-	if isExecutable(sys, const []byte("./finc/bin/finc")) {
-		return putBytes(out, 0, const []byte("./finc/bin/finc")), true
+	if n, ok := tryFincCandidate(fs, const []byte("../../finc/bin"), out); ok {
+		return n, true
 	}
-	if isExecutable(sys, const []byte("../../finc/bin/finc")) {
-		return putBytes(out, 0, const []byte("../../finc/bin/finc")), true
-	}
-	// Check relative to the running `edit` binary itself via /proc/self/exe
-	var selfLink [24]byte
-	_ = makeCPath(selfLink[:], const []byte("/proc/self/exe"))
-	var exeBuf [512]byte
-	var exeLen i64 = 0
-	unsafe {
-		exeLen = sys.Raw6(SysReadlink, ptrAddr(&selfLink[0]), ptrAddr(&exeBuf[0]), u64(len(exeBuf)-1), 0, 0, 0)
-	}
-	if exeLen > 0 {
-		el := usize(exeLen)
-		// Strip binary basename -> dir of `edit`
+	// Check relative to `edit` argv[0] (supports both `/` and `\`)
+	if env.ArgsCount() > 0 {
+		exe := const []byte(env.Arg(0))
 		dirEnd := usize(0)
-		for i := el; i > 0; i-- {
-			if exeBuf[i-1] == '/' {
+		for i := len(exe); i > 0; i-- {
+			if exe[i-1] == '/' || exe[i-1] == '\\' {
 				dirEnd = i - 1
 				break
 			}
 		}
-		if dirEnd > 0 {
+		if dirEnd > 0 && dirEnd < 460 {
 			var cand [512]byte
-			cp := putBytes(cand[:], 0, exeBuf[:dirEnd])
-			cp = putStr(cand[:], cp, "/../finc/bin/finc")
-			if isExecutable(sys, cand[:cp]) {
-				return putBytes(out, 0, cand[:cp]), true
+			cp := putBytes(cand[:], 0, exe[:dirEnd])
+			cp = putStr(cand[:], cp, "/../finc/bin")
+			if n, ok := tryFincCandidate(fs, cand[:cp], out); ok {
+				return n, true
 			}
-			cp = putBytes(cand[:], 0, exeBuf[:dirEnd])
-			cp = putStr(cand[:], cp, "/finc")
-			if isExecutable(sys, cand[:cp]) {
-				return putBytes(out, 0, cand[:cp]), true
+			if n, ok := tryFincCandidate(fs, exe[:dirEnd], out); ok {
+				return n, true
 			}
 		}
 	}
-	// Search $PATH
-	pathVal, hasPath := env.GetEnv("PATH")
-	if hasPath {
+	// Search $PATH (handles both Windows `;` and POSIX `:` delimiters)
+	if pathVal, hasPath := env.GetEnv("PATH"); hasPath {
 		pb := const []byte(pathVal)
+		var sep byte = ':'
+		for i := usize(0); i < len(pb); i++ {
+			if pb[i] == ';' {
+				sep = ';'
+				break
+			}
+		}
 		start := usize(0)
 		for i := usize(0); i <= len(pb); i++ {
-			if i == len(pb) || pb[i] == ':' {
+			if i == len(pb) || pb[i] == sep {
 				if i > start {
-					var cand [512]byte
-					cp := putBytes(cand[:], 0, pb[start:i])
-					if cp > 0 && cand[cp-1] != '/' {
-						cp = putStr(cand[:], cp, "/")
-					}
-					cp = putStr(cand[:], cp, "finc")
-					if isExecutable(sys, cand[:cp]) {
-						return putBytes(out, 0, cand[:cp]), true
+					if n, ok := tryFincCandidate(fs, pb[start:i], out); ok {
+						return n, true
 					}
 				}
 				start = i + 1
@@ -146,180 +111,87 @@ func FindFincBinary(sys Syscall, env Env, overridePath const []byte, out []byte)
 	return 0, false
 }
 
-// BuildFileURI converts a relative or absolute path into `file:///abs/path`.
-func BuildFileURI(sys Syscall, path const []byte, out []byte) usize with Unsafe {
+func putPathSlashes(dst []byte, pos usize, src const []byte) usize {
+	rem := len(dst) - pos
+	n := len(src)
+	if n > rem {
+		n = rem
+	}
+	for i := usize(0); i < n; i++ {
+		b := src[i]
+		if b == '\\' {
+			b = '/'
+		}
+		dst[pos+i] = b
+	}
+	return pos + n
+}
+
+// BuildFileURI converts a relative or absolute POSIX/Windows path into `file:///abs/path`.
+func BuildFileURI(env Env, path const []byte, out []byte) usize {
 	p := putStr(out, 0, "file://")
 	if len(path) > 0 && path[0] == '/' {
-		return putBytes(out, p, path)
+		return putPathSlashes(out, p, path)
+	}
+	// Windows absolute path (`C:\foo\bar.fc` or `C:/foo/bar.fc`) -> `file:///C:/foo/bar.fc`
+	if len(path) >= 2 && path[1] == ':' {
+		p = putStr(out, p, "/")
+		return putPathSlashes(out, p, path)
 	}
 	var cwd [512]byte
-	var ret i64 = 0
-	unsafe {
-		ret = sys.Raw6(SysGetcwd, ptrAddr(&cwd[0]), u64(len(cwd)), 0, 0, 0, 0)
-	}
-	if ret > 0 {
-		cl := usize(0)
-		for cl < len(cwd) && cwd[cl] != 0 {
-			cl++
+	if cl, err := env.Getwd(cwd[:]); err == nil && cl > 0 {
+		if cl >= 2 && cwd[1] == ':' {
+			p = putStr(out, p, "/")
 		}
-		p = putBytes(out, p, cwd[:cl])
-		if cl > 0 && cwd[cl-1] != '/' {
+		p = putPathSlashes(out, p, cwd[:cl])
+		if cwd[cl-1] != '/' && cwd[cl-1] != '\\' {
 			p = putStr(out, p, "/")
 		}
 	}
-	// Strip leading "./"
+	// Strip leading "./" or ".\"
 	src := path
-	if len(src) >= 2 && src[0] == '.' && src[1] == '/' {
+	if len(src) >= 2 && src[0] == '.' && (src[1] == '/' || src[1] == '\\') {
 		src = src[2:]
 	}
-	return putBytes(out, p, src)
+	return putPathSlashes(out, p, src)
 }
 
-func writeAllFD(sys Syscall, fd i32, data const []byte) bool with Div, Unsafe {
-	pos := usize(0)
-	for pos < len(data) {
-		var ret i64 = 0
-		unsafe {
-			ret = sys.Raw6(SysWrite, u64(fd), slicePtr(data[pos:]), u64(len(data)-pos), 0, 0, 0)
-		}
-		if ret < 0 {
-			errno := -ret
-			if errno == ErrIntr || errno == ErrAgain {
-				continue
-			}
-			return false
-		}
-		if ret == 0 {
-			return false
-		}
-		pos += usize(ret)
-	}
-	return true
-}
-
-func getI32LE(b const []byte, off usize) i32 {
-	v := u32(b[off]) | (u32(b[off+1]) << 8) | (u32(b[off+2]) << 16) | (u32(b[off+3]) << 24)
-	return i32(v)
-}
-
-// Start spawns `<fincBin> lsp` connected via pipes and sends initialize + initialized.
-func (c *Client) Start(sys Syscall, env Env, fincBin const []byte, filePath const []byte) bool with Div, Unsafe {
+// Start spawns `<fincBin> lsp` via `Exec.Spawn` and sends initialize + initialized.
+func (c *Client) Start(ex Exec, env Env, fincBin const []byte, filePath const []byte) bool {
 	c.Active = false
-	c.InFD = -1
-	c.OutFD = -1
 	c.NextID = 1
 	c.DocVersion = 1
 	c.RxLen = 0
 
-	var binC [512]byte
-	if !makeCPath(binC[:], fincBin) {
+	var args [1]string
+	args[0] = "lsp"
+	proc, err := ex.Spawn(string(fincBin), args[:])
+	if err != nil {
 		return false
 	}
-	var argLsp [8]byte
-	argLsp[0] = 'l'
-	argLsp[1] = 's'
-	argLsp[2] = 'p'
-	argLsp[3] = 0
-
-	// Build minimal envp with PATH and HOME so finc lsp can resolve modules/cache
-	var envPath [512]byte
-	var envHome [256]byte
-	var envp [3]u64
-	envCnt := usize(0)
-	if pv, ok := env.GetEnv("PATH"); ok {
-		ep := putStr(envPath[:], 0, "PATH=")
-		ep = putBytes(envPath[:], ep, const []byte(pv))
-		if ep < len(envPath) {
-			envPath[ep] = 0
-			envp[envCnt] = ptrAddr(&envPath[0])
-			envCnt++
-		}
-	}
-	if hv, ok := env.GetEnv("HOME"); ok {
-		ep := putStr(envHome[:], 0, "HOME=")
-		ep = putBytes(envHome[:], ep, const []byte(hv))
-		if ep < len(envHome) {
-			envHome[ep] = 0
-			envp[envCnt] = ptrAddr(&envHome[0])
-			envCnt++
-		}
-	}
-	envp[envCnt] = 0
-
-	var argv [3]u64
-	argv[0] = ptrAddr(&binC[0])
-	argv[1] = ptrAddr(&argLsp[0])
-	argv[2] = 0
-
-	var inPipe [8]byte
-	var outPipe [8]byte
-	var r1 i64 = 0
-	var r2 i64 = 0
-	unsafe {
-		r1 = sys.Raw6(SysPipe2, ptrAddr(&inPipe[0]), OCloexec, 0, 0, 0, 0)
-		r2 = sys.Raw6(SysPipe2, ptrAddr(&outPipe[0]), OCloexec, 0, 0, 0, 0)
-	}
-	if r1 < 0 || r2 < 0 {
-		return false
-	}
-	inRd := getI32LE(inPipe[:], 0)
-	inWr := getI32LE(inPipe[:], 4)
-	outRd := getI32LE(outPipe[:], 0)
-	outWr := getI32LE(outPipe[:], 4)
-
-	var pid i64 = 0
-	unsafe {
-		pid = sys.Raw6(SysFork, 0, 0, 0, 0, 0, 0)
-	}
-	if pid < 0 {
-		unsafe {
-			_ = sys.Raw6(SysClose, u64(inRd), 0, 0, 0, 0, 0)
-			_ = sys.Raw6(SysClose, u64(inWr), 0, 0, 0, 0, 0)
-			_ = sys.Raw6(SysClose, u64(outRd), 0, 0, 0, 0, 0)
-			_ = sys.Raw6(SysClose, u64(outWr), 0, 0, 0, 0, 0)
-		}
-		return false
-	}
-	if pid == 0 {
-		// Child process: wire stdin/stdout to pipes, redirect stderr to /dev/null via close
-		unsafe {
-			_ = sys.Raw6(SysDup2, u64(inRd), 0, 0, 0, 0, 0)
-			_ = sys.Raw6(SysDup2, u64(outWr), 1, 0, 0, 0, 0)
-			_ = sys.Raw6(SysClose, 2, 0, 0, 0, 0, 0)
-			_ = sys.Raw6(SysExecve, ptrAddr(&binC[0]), ptrAddr(&argv[0]), ptrAddr(&envp[0]), 0, 0, 0)
-			_ = sys.Raw6(SysExit, 127, 0, 0, 0, 0, 0)
-		}
-	}
-
-	// Parent process
-	unsafe {
-		_ = sys.Raw6(SysClose, u64(inRd), 0, 0, 0, 0, 0)
-		_ = sys.Raw6(SysClose, u64(outWr), 0, 0, 0, 0, 0)
-		// Make outRd non-blocking so UI loop never stalls
-		_ = sys.Raw6(SysFcntl, u64(outRd), FSetFl, ONonBlock, 0, 0, 0)
-	}
-	c.Pid = pid
-	c.InFD = inWr
-	c.OutFD = outRd
+	c.proc = proc
 	c.Active = true
-	c.URILen = BuildFileURI(sys, filePath, c.URI[:])
+	c.URILen = BuildFileURI(env, filePath, c.URI[:])
 
-	// Send initialize + initialized
+	// Send `initialize` + `initialized`
 	var rootURI [600]byte
-	ruLen := BuildFileURI(sys, const []byte("."), rootURI[:])
-	var frame [1200]byte
-	n1 := BuildInitialize(c.NextID, rootURI[:ruLen], frame[:])
+	rLen := BuildFileURI(env, const []byte("."), rootURI[:])
+	var frame [1536]byte
+	n1 := BuildInitialize(c.NextID, rootURI[:rLen], frame[:])
 	c.NextID++
-	if !writeAllFD(sys, c.InFD, frame[:n1]) {
-		c.Stop(sys)
+	if c.proc.Write(frame[:n1]) != nil {
+		c.Stop()
 		return false
 	}
 	n2 := BuildInitialized(frame[:])
-	_ = writeAllFD(sys, c.InFD, frame[:n2])
+	if c.proc.Write(frame[:n2]) != nil {
+		c.Stop()
+		return false
+	}
 	return true
 }
 
-func (c *Client) Stop(sys Syscall) with Div, Unsafe {
+func (c *Client) Stop() {
 	if !c.Active {
 		return
 	}
@@ -327,66 +199,66 @@ func (c *Client) Stop(sys Syscall) with Div, Unsafe {
 	var frame [256]byte
 	n1 := BuildShutdown(c.NextID, frame[:])
 	c.NextID++
-	_ = writeAllFD(sys, c.InFD, frame[:n1])
+	_ = c.proc.Write(frame[:n1])
 	n2 := BuildExit(frame[:])
-	_ = writeAllFD(sys, c.InFD, frame[:n2])
-	unsafe {
-		_ = sys.Raw6(SysClose, u64(c.InFD), 0, 0, 0, 0, 0)
-		_ = sys.Raw6(SysClose, u64(c.OutFD), 0, 0, 0, 0, 0)
-		if c.Pid > 0 {
-			_ = sys.Raw6(SysKill, u64(c.Pid), SigTerm, 0, 0, 0, 0)
-			var st i32 = 0
-			_ = sys.Raw6(SysWait4, u64(c.Pid), ptrAddr(&st), 0, 0, 0, 0)
-		}
-	}
-	c.InFD = -1
-	c.OutFD = -1
-	c.Pid = 0
+	_ = c.proc.Write(frame[:n2])
+	_ = c.proc.Close()
 }
 
-func (c *Client) SendDidOpen(sys Syscall, part1 const []byte, part2 const []byte, scratch []byte, out []byte) with Div, Unsafe {
+func (c *Client) PollWithStdin(timeoutMs u32) (bool, bool) {
+	return c.proc.PollWithStdin(timeoutMs)
+}
+
+func (c *Client) PollRead(timeoutMs u32) bool {
+	if !c.Active {
+		return false
+	}
+	return c.proc.PollRead(timeoutMs)
+}
+
+func (c *Client) SendDidOpen(part1 const []byte, part2 const []byte, scratch []byte, out []byte) {
 	if !c.Active {
 		return
 	}
 	n := BuildDidOpen(c.URI[:c.URILen], c.DocVersion, part1, part2, scratch, out)
-	if !writeAllFD(sys, c.InFD, out[:n]) {
-		c.Stop(sys)
+	if c.proc.Write(out[:n]) != nil {
+		c.Stop()
 	}
 }
 
 // SwitchFile retargets the active LSP session to a newly opened file (e.g. cross-package F12).
-func (c *Client) SwitchFile(sys Syscall, filePath const []byte, part1 const []byte, part2 const []byte, scratch []byte, out []byte) with Div, Unsafe {
+func (c *Client) SwitchFile(env Env, filePath const []byte, part1 const []byte, part2 const []byte, scratch []byte, out []byte) {
 	if !c.Active {
 		return
 	}
-	c.URILen = BuildFileURI(sys, filePath, c.URI[:])
+	c.URILen = BuildFileURI(env, filePath, c.URI[:])
 	c.DocVersion++
-	c.SendDidOpen(sys, part1, part2, scratch, out)
+	c.SendDidOpen(part1, part2, scratch, out)
 }
 
-func (c *Client) SendDidChange(sys Syscall, part1 const []byte, part2 const []byte, scratch []byte, out []byte) with Div, Unsafe {
+func (c *Client) SendDidChange(part1 const []byte, part2 const []byte, scratch []byte, out []byte) {
 	if !c.Active {
 		return
 	}
 	c.DocVersion++
 	n := BuildDidChange(c.URI[:c.URILen], c.DocVersion, part1, part2, scratch, out)
-	if !writeAllFD(sys, c.InFD, out[:n]) {
-		c.Stop(sys)
+	if c.proc.Write(out[:n]) != nil {
+		c.Stop()
 	}
 }
 
-func (c *Client) SendDidSave(sys Syscall) with Div, Unsafe {
+func (c *Client) SendDidSave() {
 	if !c.Active {
 		return
 	}
 	var frame [1200]byte
 	n := BuildDidSave(c.URI[:c.URILen], frame[:])
-	if !writeAllFD(sys, c.InFD, frame[:n]) {
-		c.Stop(sys)
+	if c.proc.Write(frame[:n]) != nil {
+		c.Stop()
 	}
 }
 
-func (c *Client) RequestHover(sys Syscall, line0 usize, col0 usize) with Div, Unsafe {
+func (c *Client) RequestHover(line0 usize, col0 usize) {
 	if !c.Active {
 		return
 	}
@@ -395,12 +267,12 @@ func (c *Client) RequestHover(sys Syscall, line0 usize, col0 usize) with Div, Un
 	c.HoverReqID = id
 	var frame [1200]byte
 	n := BuildPosRequest(id, "textDocument/hover", c.URI[:c.URILen], line0, col0, frame[:])
-	if !writeAllFD(sys, c.InFD, frame[:n]) {
-		c.Stop(sys)
+	if c.proc.Write(frame[:n]) != nil {
+		c.Stop()
 	}
 }
 
-func (c *Client) RequestDefinition(sys Syscall, line0 usize, col0 usize) with Div, Unsafe {
+func (c *Client) RequestDefinition(line0 usize, col0 usize) {
 	if !c.Active {
 		return
 	}
@@ -409,47 +281,67 @@ func (c *Client) RequestDefinition(sys Syscall, line0 usize, col0 usize) with Di
 	c.DefReqID = id
 	var frame [1200]byte
 	n := BuildPosRequest(id, "textDocument/definition", c.URI[:c.URILen], line0, col0, frame[:])
-	if !writeAllFD(sys, c.InFD, frame[:n]) {
-		c.Stop(sys)
+	if c.proc.Write(frame[:n]) != nil {
+		c.Stop()
+	}
+}
+
+func (c *Client) RequestReferences(line0 usize, col0 usize) {
+	if !c.Active {
+		return
+	}
+	id := c.NextID
+	c.NextID++
+	c.RefsReqID = id
+	var frame [1200]byte
+	n := BuildReferencesRequest(id, c.URI[:c.URILen], line0, col0, false, frame[:])
+	if c.proc.Write(frame[:n]) != nil {
+		c.Stop()
+	}
+}
+
+func (c *Client) RequestDocumentSymbols() {
+	if !c.Active {
+		return
+	}
+	id := c.NextID
+	c.NextID++
+	c.SymsReqID = id
+	var frame [1200]byte
+	n := BuildDocumentSymbolRequest(id, c.URI[:c.URILen], frame[:])
+	if c.proc.Write(frame[:n]) != nil {
+		c.Stop()
 	}
 }
 
 // ReadAvailable drains non-blocking bytes from child stdout into RxBuf.
-func (c *Client) ReadAvailable(sys Syscall) bool with Div, Unsafe {
-	if !c.Active || c.OutFD < 0 {
+func (c *Client) ReadAvailable() bool {
+	if !c.Active {
 		return false
 	}
 	gotAny := false
-	for c.RxLen < len(c.RxBuf) {
-		var ret i64 = 0
-		unsafe {
-			ret = sys.Raw6(SysRead, u64(c.OutFD), slicePtr(c.RxBuf[c.RxLen:]), u64(len(c.RxBuf)-c.RxLen), 0, 0, 0)
-		}
-		if ret > 0 {
-			c.RxLen += usize(ret)
+	for step := usize(0); step < 64 && c.RxLen < len(c.RxBuf); step++ {
+		n, err := c.proc.ReadNonBlock(c.RxBuf[c.RxLen:])
+		if n > 0 {
+			c.RxLen += n
 			gotAny = true
 			continue
 		}
-		if ret == 0 {
-			c.Stop(sys)
-			break
+		if err == ErrEOF || err == ErrClosed {
+			c.Stop()
 		}
-		errno := -ret
-		if errno == ErrIntr {
-			continue
-		}
-		break // EAGAIN
+		break
 	}
 	return gotAny
 }
 
 // NextMessage extracts and parses one complete JSON-RPC message from RxBuf.
-func (c *Client) NextMessage(dl *DiagList, out *ParsedMsg) bool {
+func (c *Client) NextMessage(dl *DiagList, rl *RefList, sl *SymbolList, out *ParsedMsg) bool {
 	bStart, bLen, consumed, ok := TryExtractFrame(c.RxBuf[:c.RxLen])
 	if !ok {
 		return false
 	}
-	ParseMessage(c.RxBuf[bStart:bStart+bLen], c.HoverReqID, c.DefReqID, dl, out)
+	ParseMessage(c.RxBuf[bStart:bStart+bLen], c.HoverReqID, c.DefReqID, c.RefsReqID, c.SymsReqID, dl, rl, sl, out)
 	// Compact remaining bytes
 	rem := c.RxLen - consumed
 	for i := usize(0); i < rem; i++ {

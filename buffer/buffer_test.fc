@@ -35,7 +35,7 @@ func TestGapBufInsertDeleteMoveAndUTF8(t *testing.T) {
 	t.Assert(bufEquals(&g, "Здравей, FinCore свят!"), "UTF-8 mid-insert matches")
 
 	_ = g.Load(const []byte("\tЗд\nsecond line\nthird"))
-	var starts [32]u32
+	var starts [128]byte
 	li := NewLineIndex(starts[:])
 	li.Sync(&g)
 	t.AssertEqUint(u64(li.LineCount()), 3, "3 lines")

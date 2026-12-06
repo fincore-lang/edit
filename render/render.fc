@@ -22,7 +22,50 @@ const (
 	PromptSearch u8 = 1
 	PromptGoto   u8 = 2
 	PromptSaveAs u8 = 3
+
+	MaxPaletteVisible usize = 12
+	MaxPaletteLabel   usize = 72
+	MaxPaletteDetail  usize = 36
+
+	PaletteModeCommands u8 = 0
+	PaletteModeSymbols  u8 = 1
+	PaletteModeFiles    u8 = 2
+	PaletteModeLine     u8 = 3
+	PaletteModeDatalog  u8 = 4
+
+	PalBadgeNone  u8 = 0
+	PalBadgeCmd   u8 = 1
+	PalBadgeFunc  u8 = 2
+	PalBadgeMeth  u8 = 3
+	PalBadgeType  u8 = 4
+	PalBadgeEnum  u8 = 5
+	PalBadgeTrait u8 = 6
+	PalBadgeConst u8 = 7
+	PalBadgeVar   u8 = 8
+	PalBadgeFile  u8 = 9
+	PalBadgeTest  u8 = 10
+	PalBadgeQuery u8 = 11
 )
+
+type PaletteRow struct {
+	Badge     u8
+	Label     [MaxPaletteLabel]byte
+	LabelLen  usize
+	MatchMask [MaxPaletteLabel]u8
+	Detail    [MaxPaletteDetail]byte
+	DetailLen usize
+}
+
+type PaletteView struct {
+	Open       bool
+	Mode       u8
+	Query      const []byte
+	Rows       [MaxPaletteVisible]PaletteRow
+	RowCount   usize
+	SelInView  usize
+	TotalMatch usize
+	TotalAll   usize
+}
 
 type ViewState struct {
 	ScreenRows usize
@@ -43,10 +86,14 @@ type ViewState struct {
 	BracketA   usize
 	BracketB   usize
 
-	Lang       u8
-	Dirty      bool
-	UndoDepth  usize
-	FileName   const []byte
+	Lang          u8
+	Dirty         bool
+	ReadOnly      bool
+	LargeMode     bool
+	FileTotalSize u64
+	WindowOff     u64
+	UndoDepth     usize
+	FileName      const []byte
 
 	PromptMode   u8
 	PromptQuery  const []byte
@@ -60,6 +107,13 @@ type ViewState struct {
 	HasDiags  bool
 	Diags     const *lsp.DiagList
 	HoverText const []byte
+	RefsOpen  bool
+	Refs      const *lsp.RefList
+	RefsSel   usize
+	PalOpen   bool
+	Palette   const *PaletteView
+	DeadLines const []u32
+	FnInfo    const []byte
 	HasTheme  bool
 	Theme     const *Theme
 }
@@ -221,7 +275,7 @@ func matchAtSlice(line const []byte, pos usize, needle const []byte, caseSens bo
 
 // RenderFrame renders the entire editor viewport, status bar, and prompt bar
 // into `outBuf` and returns the number of ANSI bytes written.
-func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf []byte) usize {
+func RenderFrame(g *buffer.SumTree, li *buffer.LineIndex, vs *ViewState, outBuf []byte) usize {
 	fb := FrameBuf{buf: outBuf, pos: 0}
 	if vs.ScreenRows < 3 || vs.ScreenCols < 10 {
 		return 0
@@ -257,7 +311,7 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 		}
 		for r := startScan; r < vs.ScrollRow && r < totalLines; r++ {
 			ls := li.LineStart(r)
-			le := li.LineEnd(g, r)
+			le := li.LineEndST(g, r)
 			ll := le - ls
 			if ll > MaxLineBytes {
 				ll = MaxLineBytes
@@ -320,13 +374,22 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 
 		// Copy line & compute syntax tokens
 		ls := li.LineStart(row)
-		le := li.LineEnd(g, row)
+		le := li.LineEndST(g, row)
 		ll := le - ls
 		if ll > MaxLineBytes {
 			ll = MaxLineBytes
 		}
 		_ = g.CopyRange(ls, ll, lineBuf[:ll])
 		inBlk = syntax.HighlightLine(vs.Lang, lineBuf[:ll], inBlk, tokBuf[:ll])
+
+		// Live Datalog dead-code dimming: dim declaration lines unreachable from entry/tests
+		isDeadRow := false
+		for dli := usize(0); dli < len(vs.DeadLines); dli++ {
+			if usize(vs.DeadLines[dli]) == row {
+				isDeadRow = true
+				break
+			}
+		}
 
 		// Mark diagnostic spans on this line (0=none, 1=error, 2=warning)
 		var diagMask [MaxLineBytes]u8
@@ -459,6 +522,11 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 					} else if dSev == lsp.SevWarning {
 						fb.putFG(th.WarningFg)
 						lastTok = 252
+					} else if isDeadRow {
+						if lastTok != syntax.TokComment {
+							putTokFG(&fb, th, syntax.TokComment)
+							lastTok = syntax.TokComment
+						}
 					} else if tok != lastTok {
 						putTokFG(&fb, th, tok)
 						lastTok = tok
@@ -502,6 +570,31 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 	if vs.Dirty {
 		lb.putStr(" [+]")
 	}
+	if vs.LargeMode {
+		if vs.ReadOnly {
+			lb.putStr(" [RO ")
+		} else if g.WalActive() {
+			lb.putStr(" [WAL ")
+		} else {
+			lb.putStr(" [ST ")
+		}
+		var szBuf [24]byte
+		sz := vs.FileTotalSize
+		sn := usize(0)
+		if sz >= 1024*1024*1024 {
+			gb10 := (sz * 10) / (1024 * 1024 * 1024)
+			sn = formatTo(szBuf[:], "%d.%d GB", gb10/10, gb10%10)
+		} else if sz >= 1024*1024 {
+			mb10 := (sz * 10) / (1024 * 1024)
+			sn = formatTo(szBuf[:], "%d.%d MB", mb10/10, mb10%10)
+		} else {
+			sn = formatTo(szBuf[:], "%d KB", sz/1024)
+		}
+		lb.putBytes(szBuf[:sn])
+		lb.putStr("]")
+	} else if vs.ReadOnly {
+		lb.putStr(" [RO]")
+	}
 	lb.putStr("  ")
 	lb.putStr(syntax.LangName(vs.Lang))
 	if vs.LspActive {
@@ -514,6 +607,10 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 		} else {
 			lb.putStr("  LSP ok")
 		}
+	}
+	if len(vs.FnInfo) > 0 {
+		lb.putStr("  ")
+		lb.putBytes(vs.FnInfo)
 	}
 	if vs.HasSelection && vs.SelEnd > vs.SelStart {
 		lb.putStr("  Sel ")
@@ -528,7 +625,15 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 	rb.putStr(", Col ")
 	rb.putUint(vs.CursorCol + 1)
 	rb.putStr("  ")
-	if totalLines > 0 {
+	if vs.LargeMode && vs.FileTotalSize > 0 {
+		absOff := u64(vs.CursorPos)
+		if absOff > vs.FileTotalSize {
+			absOff = vs.FileTotalSize
+		}
+		pct := usize((absOff * 100) / vs.FileTotalSize)
+		rb.putUint(pct)
+		rb.putStr("%")
+	} else if totalLines > 0 {
 		pct := ((vs.CursorRow + 1) * 100) / totalLines
 		rb.putUint(pct)
 		rb.putStr("%")
@@ -607,23 +712,32 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 		}
 		if !shownDiag {
 			if vs.LspActive {
-				fb.putStr(" ^S Save  ^Z/^Y Undo  ^F Find  Alt+K Hover  Alt+G/^] Def  Alt+N/P Diag  ^Q Quit")
+				fb.putStr(" ^P Palette  ^S Save  ^F Find  Alt+K Hover  Alt+G Def  Alt+R Refs  ^Q Quit")
 			} else {
-				fb.putStr(" ^S Save  ^Z Undo  ^Y Redo  ^F Find  ^G Line  ^C/^X/^V Copy/Cut/Paste  ^Q Quit")
+				fb.putStr(" ^P Palette  ^S Save  ^Z Undo  ^F Find  ^G Line  ^C/^X/^V Copy/Cut/Paste  ^Q Quit")
 			}
 		}
 	}
 	fb.putStr("\x1b[K")
 
-	// Floating TrueColor Hover popup (Alt+K) positioned cleanly above or below cursor
-	if len(vs.HoverText) > 0 && vs.PromptMode == PromptNone && textRows >= 6 && vs.ScreenCols >= 30 {
+	// Floating Command Palette (^P), LSP References picker (Alt+R), or Hover popup (Alt+K)
+	var palCurY usize = 0
+	var palCurX usize = 0
+	if vs.PalOpen && textRows >= 6 && vs.ScreenCols >= 28 {
+		palCurY, palCurX = renderPalettePopup(&fb, vs, th, textRows)
+	} else if vs.RefsOpen && vs.Refs.Count > 0 && textRows >= 4 && vs.ScreenCols >= 24 {
+		renderRefsPopup(&fb, vs, th, textRows)
+	} else if len(vs.HoverText) > 0 && vs.PromptMode == PromptNone && textRows >= 6 && vs.ScreenCols >= 30 {
 		renderHoverPopup(&fb, vs, th, textRows, gutter)
 	}
 
 	// Position terminal cursor
 	var curY usize = 1
 	var curX usize = 1
-	if vs.PromptMode != PromptNone {
+	if palCurY > 0 {
+		curY = palCurY
+		curX = palCurX
+	} else if vs.PromptMode != PromptNone {
 		curY = vs.ScreenRows
 		curX = promptCursorCol + 1
 	} else {
@@ -646,7 +760,11 @@ func RenderFrame(g *buffer.GapBuf, li *buffer.LineIndex, vs *ViewState, outBuf [
 	fb.putUint(curY)
 	fb.putStr(";")
 	fb.putUint(curX)
-	fb.putStr("H\x1b[?25h\x1b[?2026l")
+	if vs.RefsOpen && !vs.PalOpen {
+		fb.putStr("H\x1b[?25l\x1b[?2026l")
+	} else {
+		fb.putStr("H\x1b[?25h\x1b[?2026l")
+	}
 	return fb.pos
 }
 
@@ -773,6 +891,453 @@ func renderHoverPopup(fb *FrameBuf, vs *ViewState, th const *Theme, textRows usi
 	// Bottom border
 	fb.putStr("\x1b[")
 	fb.putUint(topRow + 1 + nLines)
+	fb.putStr(";")
+	fb.putUint(leftCol)
+	fb.putStr("H")
+	fb.putBG(th.HoverBg)
+	fb.putFG(th.HoverBorder)
+	fb.putByte('+')
+	if boxW > 2 {
+		for k := usize(0); k < boxW-2; k++ {
+			fb.putByte('-')
+		}
+	}
+	fb.putStr("+\x1b[0m")
+}
+
+func putPaletteBadge(fb *FrameBuf, th const *Theme, badge u8) usize {
+	if badge == PalBadgeCmd {
+		fb.putFG(th.HoverBorder)
+		fb.putStr("[cmd]  ")
+		return 7
+	}
+	if badge == PalBadgeFunc {
+		fb.putFG(th.Func)
+		fb.putStr("[fn]   ")
+		return 7
+	}
+	if badge == PalBadgeMeth {
+		fb.putFG(th.Builtin)
+		fb.putStr("[meth] ")
+		return 7
+	}
+	if badge == PalBadgeType {
+		fb.putFG(th.Type)
+		fb.putStr("[type] ")
+		return 7
+	}
+	if badge == PalBadgeEnum {
+		fb.putFG(th.Type)
+		fb.putStr("[enum] ")
+		return 7
+	}
+	if badge == PalBadgeTrait {
+		fb.putFG(th.Keyword)
+		fb.putStr("[trai] ")
+		return 7
+	}
+	if badge == PalBadgeConst {
+		fb.putFG(th.Number)
+		fb.putStr("[cnst] ")
+		return 7
+	}
+	if badge == PalBadgeVar {
+		fb.putFG(th.Text)
+		fb.putStr("[var]  ")
+		return 7
+	}
+	if badge == PalBadgeFile {
+		fb.putFG(th.String)
+		fb.putStr("[file] ")
+		return 7
+	}
+	if badge == PalBadgeTest {
+		fb.putFG(th.String)
+		fb.putStr("[test] ")
+		return 7
+	}
+	if badge == PalBadgeQuery {
+		fb.putFG(th.Keyword)
+		fb.putStr("[dl]   ")
+		return 7
+	}
+	return 0
+}
+
+// renderPalettePopup draws a VS Code-style top-centered Command Palette with live fuzzy input,
+// returning the (row, col) 1-based terminal cursor coordinates inside the query input box.
+func renderPalettePopup(fb *FrameBuf, vs *ViewState, th const *Theme, textRows usize) (usize, usize) {
+	pv := vs.Palette
+	boxW := vs.ScreenCols
+	if boxW > 78 {
+		boxW = 78
+	}
+	if boxW < 28 {
+		boxW = vs.ScreenCols
+	}
+	leftCol := usize(1)
+	if vs.ScreenCols > boxW {
+		leftCol = (vs.ScreenCols-boxW)/2 + 1
+	}
+	topRow := usize(2)
+	if textRows <= 9 {
+		topRow = 1
+	}
+	innerW := usize(0)
+	if boxW > 2 {
+		innerW = boxW - 2
+	}
+
+	// Compute visible rows (clamp to fit nicely in top ~60% of viewport)
+	maxVis := MaxPaletteVisible
+	if textRows > 8 && textRows-6 < maxVis {
+		maxVis = textRows - 6
+	}
+	if maxVis == 0 {
+		maxVis = 1
+	}
+	nVis := pv.RowCount
+	if nVis > maxVis {
+		nVis = maxVis
+	}
+	displayRows := nVis
+	if displayRows == 0 {
+		displayRows = 1
+	}
+
+	// 1. Top title border
+	var title string = "+- Palette: Commands  [@ symbols  # files  ? datalog  : line] "
+	if pv.Mode == PaletteModeSymbols {
+		title = "+- Palette: Project Symbols (@)  [> cmd  # files  ? dl] "
+	} else if pv.Mode == PaletteModeFiles {
+		title = "+- Palette: Files (#)  [> commands  @ symbols  ? dl] "
+	} else if pv.Mode == PaletteModeDatalog {
+		title = "+- Palette: Datalog (?)  [impact|callers|callees|dead|hubs|cycles|cap] "
+	} else if pv.Mode == PaletteModeLine {
+		title = "+- Palette: Go to Line (:) "
+	}
+	tBytes := const []byte(title)
+	fb.putStr("\x1b[")
+	fb.putUint(topRow)
+	fb.putStr(";")
+	fb.putUint(leftCol)
+	fb.putStr("H")
+	fb.putBG(th.HoverBg)
+	fb.putFG(th.HoverBorder)
+	if len(tBytes) >= boxW {
+		fb.putBytes(tBytes[:boxW-1])
+	} else {
+		fb.putBytes(tBytes)
+		for k := len(tBytes); k+1 < boxW; k++ {
+			fb.putByte('-')
+		}
+	}
+	fb.putByte('+')
+
+	// 2. Query input row
+	inputRow := topRow + 1
+	fb.putStr("\x1b[")
+	fb.putUint(inputRow)
+	fb.putStr(";")
+	fb.putUint(leftCol)
+	fb.putStr("H")
+	fb.putBG(th.HoverBg)
+	fb.putFG(th.HoverBorder)
+	fb.putByte('|')
+	fb.putBG(th.PromptBg)
+	fb.putBoldFG(th.HoverBorder)
+	fb.putStr(" > ")
+	qMax := usize(0)
+	if innerW > 4 {
+		qMax = innerW - 4
+	}
+	qSlice := pv.Query
+	if len(qSlice) > qMax {
+		qSlice = qSlice[len(qSlice)-qMax:]
+	}
+	fb.putFG(th.PromptInput)
+	fb.putBytes(qSlice)
+	usedIn := 3 + len(qSlice)
+	if innerW > usedIn {
+		fb.putSpaces(innerW - usedIn)
+	}
+	fb.putBG(th.HoverBg)
+	fb.putFG(th.HoverBorder)
+	fb.putByte('|')
+
+	curY := inputRow
+	curX := leftCol + 1 + 3 + len(qSlice)
+	if curX >= leftCol+boxW-1 {
+		curX = leftCol + boxW - 2
+	}
+
+	// 3. Divider row
+	fb.putStr("\x1b[")
+	fb.putUint(topRow + 2)
+	fb.putStr(";")
+	fb.putUint(leftCol)
+	fb.putStr("H")
+	fb.putBG(th.HoverBg)
+	fb.putFG(th.HoverBorder)
+	fb.putByte('+')
+	for k := usize(0); k < innerW; k++ {
+		fb.putByte('-')
+	}
+	fb.putByte('+')
+
+	// 4. Result rows
+	for r := usize(0); r < displayRows; r++ {
+		fb.putStr("\x1b[")
+		fb.putUint(topRow + 3 + r)
+		fb.putStr(";")
+		fb.putUint(leftCol)
+		fb.putStr("H")
+		fb.putBG(th.HoverBg)
+		fb.putFG(th.HoverBorder)
+		fb.putByte('|')
+
+		if pv.RowCount == 0 {
+			fb.putBG(th.HoverBg)
+			fb.putFG(th.PromptFg)
+			emptyMsg := const []byte("   No matching items")
+			if pv.Mode == PaletteModeLine {
+				emptyMsg = const []byte("   Type a line number and press Enter")
+			}
+			emLen := len(emptyMsg)
+			if emLen > innerW {
+				emLen = innerW
+			}
+			fb.putBytes(emptyMsg[:emLen])
+			if innerW > emLen {
+				fb.putSpaces(innerW - emLen)
+			}
+		} else {
+			row := pv.Rows[r]
+			isSel := r == pv.SelInView
+			if isSel {
+				fb.putBG(th.SelectionBg)
+				fb.putBoldFG(th.HoverBorder)
+				fb.putStr("> ")
+			} else {
+				fb.putBG(th.HoverBg)
+				fb.putFG(th.HoverFg)
+				fb.putStr("  ")
+			}
+			used := usize(2)
+			used += putPaletteBadge(fb, th, row.Badge)
+
+			// Reserve right column for Detail (shortcut or :line)
+			detLen := row.DetailLen
+			if detLen > 0 && used+detLen+4 > innerW {
+				detLen = 0
+			}
+			availLabel := usize(0)
+			if innerW > used+1 {
+				availLabel = innerW - used - 1
+				if detLen > 0 && availLabel > detLen+2 {
+					availLabel = availLabel - detLen - 2
+				}
+			}
+			lblLen := row.LabelLen
+			if lblLen > availLabel {
+				lblLen = availLabel
+			}
+			inMatch := false
+			fb.putFG(th.HoverFg)
+			for ci := usize(0); ci < lblLen; ci++ {
+				wantMatch := row.MatchMask[ci] != 0
+				if wantMatch != inMatch {
+					if wantMatch {
+						fb.putBoldFG(th.HoverBorder)
+					} else {
+						fb.putStr("\x1b[22m")
+						fb.putFG(th.HoverFg)
+					}
+					inMatch = wantMatch
+				}
+				fb.putByte(row.Label[ci])
+			}
+			if inMatch {
+				fb.putStr("\x1b[22m")
+			}
+			used += lblLen
+
+			if detLen > 0 {
+				pad := usize(1)
+				if innerW > used+detLen+1 {
+					pad = innerW - used - detLen - 1
+				}
+				fb.putSpaces(pad)
+				used += pad
+				fb.putFG(th.PromptFg)
+				fb.putBytes(row.Detail[:detLen])
+				used += detLen
+			}
+			if innerW > used {
+				fb.putSpaces(innerW - used)
+			}
+		}
+
+		fb.putBG(th.HoverBg)
+		fb.putFG(th.HoverBorder)
+		fb.putByte('|')
+	}
+
+	// 5. Bottom footer border with match count
+	var foot [80]byte
+	fn := usize(0)
+	if pv.Mode == PaletteModeLine {
+		fn = formatTo(foot[:], "+- Enter to jump, Esc to cancel ")
+	} else {
+		fn = formatTo(foot[:], "+- %d/%d matches [Up/Down Enter Esc] ", u64(pv.TotalMatch), u64(pv.TotalAll))
+	}
+	fb.putStr("\x1b[")
+	fb.putUint(topRow + 3 + displayRows)
+	fb.putStr(";")
+	fb.putUint(leftCol)
+	fb.putStr("H")
+	fb.putBG(th.HoverBg)
+	fb.putFG(th.HoverBorder)
+	if fn >= boxW {
+		fb.putBytes(foot[:boxW-1])
+	} else {
+		fb.putBytes(foot[:fn])
+		for k := fn; k+1 < boxW; k++ {
+			fb.putByte('-')
+		}
+	}
+	fb.putStr("+\x1b[0m")
+	return curY, curX
+}
+
+// shortRefPath trims a full filesystem path down to its last 2 path components
+// (e.g. `/home/user/proj/lsp/protocol.fc` -> `lsp/protocol.fc`).
+func shortRefPath(p const []byte) const []byte {
+	slashes := usize(0)
+	for i := len(p); i > 0; i-- {
+		if p[i-1] == '/' || p[i-1] == '\\' {
+			slashes++
+			if slashes == 2 {
+				return p[i:]
+			}
+		}
+	}
+	return p
+}
+
+func renderRefsPopup(fb *FrameBuf, vs *ViewState, th const *Theme, textRows usize) {
+	rl := vs.Refs
+	total := rl.Count
+	if total == 0 {
+		return
+	}
+	maxVis := usize(12)
+	if textRows > 4 && textRows-4 < maxVis {
+		maxVis = textRows - 4
+	}
+	if maxVis == 0 {
+		maxVis = 1
+	}
+	nVis := total
+	if nVis > maxVis {
+		nVis = maxVis
+	}
+	sel := vs.RefsSel
+	if sel >= total {
+		sel = total - 1
+	}
+	first := usize(0)
+	if sel >= nVis {
+		first = sel + 1 - nVis
+	}
+	if first+nVis > total {
+		first = total - nVis
+	}
+
+	boxW := vs.ScreenCols
+	if boxW > 76 {
+		boxW = 76
+	}
+	if boxW < 28 {
+		boxW = vs.ScreenCols
+	}
+	boxH := nVis + 2
+	topRow := usize(1)
+	if textRows > boxH {
+		topRow = textRows - boxH + 1
+	}
+	leftCol := usize(1)
+	if vs.ScreenCols > boxW {
+		leftCol = (vs.ScreenCols-boxW)/2 + 1
+	}
+
+	var title [64]byte
+	tLen := formatTo(title[:], "+- References (%d) [Up/Down Enter Esc] ", u64(total))
+	fb.putStr("\x1b[")
+	fb.putUint(topRow)
+	fb.putStr(";")
+	fb.putUint(leftCol)
+	fb.putStr("H")
+	fb.putBG(th.HoverBg)
+	fb.putFG(th.HoverBorder)
+	if tLen >= boxW {
+		fb.putBytes(title[:boxW-1])
+	} else {
+		fb.putBytes(title[:tLen])
+		for k := tLen; k+1 < boxW; k++ {
+			fb.putByte('-')
+		}
+	}
+	fb.putByte('+')
+
+	innerW := usize(0)
+	if boxW > 4 {
+		innerW = boxW - 4
+	}
+	var lineBuf [128]byte
+	for r := usize(0); r < nVis; r++ {
+		idx := first + r
+		loc := rl.Items[idx]
+		sp := shortRefPath(loc.Path[:loc.PathLen])
+		ln := formatTo(lineBuf[:], "%s:%d:%d", sp, u64(loc.Line+1), u64(loc.Col+1))
+		isSel := idx == sel
+
+		fb.putStr("\x1b[")
+		fb.putUint(topRow + 1 + r)
+		fb.putStr(";")
+		fb.putUint(leftCol)
+		fb.putStr("H")
+		fb.putBG(th.HoverBg)
+		fb.putFG(th.HoverBorder)
+		fb.putByte('|')
+		if isSel {
+			fb.putBG(th.SelectionBg)
+			fb.putFG(th.HoverFg)
+			fb.putStr("> ")
+		} else {
+			fb.putBG(th.HoverBg)
+			fb.putFG(th.HoverFg)
+			fb.putStr("  ")
+		}
+		showW := usize(0)
+		if innerW > 1 {
+			showW = innerW - 1
+		}
+		if ln > showW {
+			ln = showW
+		}
+		fb.putBytes(lineBuf[:ln])
+		if showW > ln {
+			fb.putSpaces(showW - ln)
+		}
+		fb.putByte(' ')
+		fb.putBG(th.HoverBg)
+		fb.putFG(th.HoverBorder)
+		fb.putByte('|')
+	}
+
+	fb.putStr("\x1b[")
+	fb.putUint(topRow + 1 + nVis)
 	fb.putStr(";")
 	fb.putUint(leftCol)
 	fb.putStr("H")

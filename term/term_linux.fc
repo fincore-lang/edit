@@ -1,333 +1,143 @@
-// Package term implements a zero-libc, pure-FinCore Linux terminal driver
-// over raw `Syscall` (ioctl TCGETS/TCSETSW/TIOCGWINSZ, poll, read/write,
-// OSC 52 clipboard, and atomic crash-safe file save).
-package term on linux with Syscall, Unsafe, Div
-
-const (
-	SysRead        u64 = 0
-	SysWrite       u64 = 1
-	SysClose       u64 = 3
-	SysPoll        u64 = 7
-	SysRtSigaction u64 = 13
-	SysIoctl       u64 = 16
-	SysFDataSync   u64 = 75
-	SysOpenAt      u64 = 257
-	SysRenameAt    u64 = 264
-
-	SigPipe u64 = 13
-
-	AtFDCwd  u64 = 0xffffffffffffff9c // -100
-	ORdOnly  u64 = 0x0
-	OWrOnly  u64 = 0x1
-	OCreat   u64 = 0x40
-	OTrunc   u64 = 0x200
-	OCloexec u64 = 0x80000
-
-	IoctlTCGETS     u64 = 0x5401
-	IoctlTCSETSW    u64 = 0x5403
-	IoctlTIOCGWINSZ u64 = 0x5413
-
-	PollIn i16 = 1
-
-	ErrNoEnt i64 = 2
-	ErrIntr  i64 = 4
-	ErrAgain i64 = 11
-)
+// Package term implements a 100% safe, zero-libc terminal and file-I/O helper
+// built strictly on FinCore's `Stdio` and `FS` capabilities (zero `unsafe`,
+// zero raw `Syscall`, Layer-2 Total).
+package term with Stdio, FS
 
 type TTY struct {
-	origTermios [64]byte
-	rawActive   bool
+	rawActive bool
 }
 
-func getU32LE(b const []byte, off usize) u32 {
-	return u32(b[off]) | (u32(b[off+1]) << 8) | (u32(b[off+2]) << 16) | (u32(b[off+3]) << 24)
-}
-
-func putU32LE(b []byte, off usize, v u32) {
-	b[off] = byte(v & 0xFF)
-	b[off+1] = byte((v >> 8) & 0xFF)
-	b[off+2] = byte((v >> 16) & 0xFF)
-	b[off+3] = byte((v >> 24) & 0xFF)
-}
-
-func getU16LE(b const []byte, off usize) u16 {
-	return u16(b[off]) | (u16(b[off+1]) << 8)
-}
-
-func WriteAllFD(sys Syscall, fd i32, data const []byte) i64 with Div, Unsafe {
-	pos := usize(0)
-	for pos < len(data) {
-		var ret i64 = 0
-		unsafe {
-			ret = sys.Raw6(SysWrite, u64(fd), slicePtr(data[pos:]), u64(len(data)-pos), 0, 0, 0)
-		}
-		if ret < 0 {
-			errno := -ret
-			if errno == ErrIntr || errno == ErrAgain {
-				continue
-			}
-			return errno
-		}
-		if ret == 0 {
-			return 5
-		}
-		pos += usize(ret)
-	}
-	return 0
-}
-
-func WriteStdout(sys Syscall, data const []byte) i64 with Div, Unsafe {
-	return WriteAllFD(sys, 1, data)
-}
-
-// IgnoreSigPipe installs SIG_IGN for SIGPIPE so a broken child pipe (e.g. LSP)
-// returns EPIPE instead of terminating the editor without restoring the TTY.
-func IgnoreSigPipe(sys Syscall) with Unsafe {
-	var act [32]byte
-	// kernel_sigaction.sa_handler = SIG_IGN (1) on Linux x86_64
-	act[0] = 1
-	unsafe {
-		_ = sys.Raw6(SysRtSigaction, SigPipe, ptrAddr(&act[0]), 0, 8, 0, 0)
-	}
+func WriteStdout(io Stdio, data const []byte) error {
+	return io.WriteStdout(data)
 }
 
 // EnterRaw switches stdin/stdout into raw mode, alternate screen, SGR 1006 mouse,
-// and bracketed paste. Pair with `defer tty.Restore(sys)`.
-func (t *TTY) EnterRaw(sys Syscall) i64 with Div, Unsafe {
-	var ret i64 = 0
-	unsafe {
-		ret = sys.Raw6(SysIoctl, 0, IoctlTCGETS, ptrAddr(&t.origTermios[0]), 0, 0, 0)
-	}
-	if ret < 0 {
-		return -ret
-	}
-	var raw [64]byte
-	for i := usize(0); i < 64; i++ {
-		raw[i] = t.origTermios[i]
-	}
-	// c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON)
-	iflag := getU32LE(raw[:], 0) & (^u32(0x0002 | 0x0100 | 0x0010 | 0x0020 | 0x0400))
-	putU32LE(raw[:], 0, iflag)
-	// c_oflag &= ~OPOST
-	oflag := getU32LE(raw[:], 4) & (^u32(0x0001))
-	putU32LE(raw[:], 4, oflag)
-	// c_cflag |= CS8
-	cflag := getU32LE(raw[:], 8) | u32(0x0030)
-	putU32LE(raw[:], 8, cflag)
-	// c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG)
-	lflag := getU32LE(raw[:], 12) & (^u32(0x0008 | 0x0002 | 0x8000 | 0x0001))
-	putU32LE(raw[:], 12, lflag)
-	// c_cc[VTIME=5] = 0, c_cc[VMIN=6] = 0 (we use poll(2) for timeout)
-	raw[17+5] = 0
-	raw[17+6] = 0
-
-	unsafe {
-		ret = sys.Raw6(SysIoctl, 0, IoctlTCSETSW, ptrAddr(&raw[0]), 0, 0, 0)
-	}
-	if ret < 0 {
-		return -ret
+// and bracketed paste. Pair with `defer tty.Restore(io)`.
+func (t *TTY) EnterRaw(io Stdio) error {
+	if err := io.EnableRawMode(); err != nil {
+		return err
 	}
 	t.rawActive = true
 	// Alt screen + SGR 1006 mouse (click + drag + wheel) + bracketed paste + beam cursor
-	_ = WriteStdout(sys, const []byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[6 q"))
-	return 0
+	_ = io.WriteStdout(const []byte("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[6 q"))
+	return nil
 }
 
 // Restore cleanly restores terminal settings and exits alternate screen.
-func (t *TTY) Restore(sys Syscall) with Div, Unsafe {
+func (t *TTY) Restore(io Stdio) {
 	if !t.rawActive {
 		return
 	}
 	t.rawActive = false
-	_ = WriteStdout(sys, const []byte("\x1b[0m\x1b[0 q\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l"))
-	unsafe {
-		_ = sys.Raw6(SysIoctl, 0, IoctlTCSETSW, ptrAddr(&t.origTermios[0]), 0, 0, 0)
-	}
+	_ = io.WriteStdout(const []byte("\x1b[0m\x1b[0 q\x1b[?25h\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?1049l"))
+	_ = io.RestoreMode()
 }
 
-// GetWinSize queries current terminal (rows, cols) via TIOCGWINSZ.
-func GetWinSize(sys Syscall) (usize, usize, bool) with Unsafe {
-	var ws [8]byte
-	var ret i64 = 0
-	unsafe {
-		ret = sys.Raw6(SysIoctl, 1, IoctlTIOCGWINSZ, ptrAddr(&ws[0]), 0, 0, 0)
-	}
-	if ret < 0 {
+// GetWinSize queries current terminal (rows, cols) via Stdio.TermSize.
+func GetWinSize(io Stdio) (usize, usize, bool) {
+	cols, rows, ok := io.TermSize()
+	if !ok || rows == 0 || cols == 0 {
 		return 24, 80, false
 	}
-	rows := usize(getU16LE(ws[:], 0))
-	cols := usize(getU16LE(ws[:], 2))
-	if rows == 0 || cols == 0 {
-		return 24, 80, false
-	}
-	return rows, cols, true
+	return usize(rows), usize(cols), true
 }
 
-// PollStdin waits up to `timeoutMs` ms for readable bytes on stdin (fd 0).
-func PollStdin(sys Syscall, timeoutMs i32) bool with Unsafe {
-	inReady, _ := PollStdinOrFD(sys, -1, timeoutMs)
-	return inReady
-}
-
-// PollStdinOrFD waits up to `timeoutMs` ms for stdin (fd 0) and an optional
-// second fd (e.g. LSP child stdout), returning (stdinReady, extraReady).
-func PollStdinOrFD(sys Syscall, extraFD i32, timeoutMs i32) (bool, bool) with Unsafe {
-	var pfds [16]byte
-	// entry 0: fd = 0, events = POLLIN
-	pfds[4] = byte(PollIn & 0xFF)
-	pfds[5] = byte((PollIn >> 8) & 0xFF)
-	nfds := u64(1)
-	if extraFD >= 0 {
-		putU32LE(pfds[:], 8, u32(extraFD))
-		pfds[12] = byte(PollIn & 0xFF)
-		pfds[13] = byte((PollIn >> 8) & 0xFF)
-		nfds = 2
-	}
-	var ret i64 = 0
-	unsafe {
-		ret = sys.Raw6(SysPoll, ptrAddr(&pfds[0]), nfds, u64(i64(timeoutMs)), 0, 0, 0)
-	}
-	if ret <= 0 {
-		return false, false
-	}
-	r0 := getU16LE(pfds[:], 6)
-	r1 := u16(0)
-	if nfds == 2 {
-		r1 = getU16LE(pfds[:], 14)
-	}
-	return (r0 & u16(PollIn)) != 0, (r1 & (u16(PollIn) | 0x10)) != 0
-}
-
-// ReadStdin reads available input bytes from stdin into `dst`.
-func ReadStdin(sys Syscall, dst []byte) usize with Unsafe {
+// ReadStdin reads currently available input bytes from stdin.
+func ReadStdin(io Stdio, dst []byte) usize {
 	if len(dst) == 0 {
 		return 0
 	}
-	var ret i64 = 0
-	unsafe {
-		ret = sys.Raw6(SysRead, 0, slicePtr(dst), u64(len(dst)), 0, 0, 0)
-	}
-	if ret <= 0 {
+	n, err := io.ReadStdin(dst)
+	if err != nil {
 		return 0
 	}
-	return usize(ret)
+	return n
 }
 
-// CopyOSC52 syncs copied text to the host desktop clipboard via OSC 52 escape sequence.
-func CopyOSC52(sys Syscall, text const []byte) with Div, Unsafe {
-	if len(text) == 0 {
+// ReadStdinTimeout waits up to `timeoutMs` for stdin input and reads it into `dst`.
+func ReadStdinTimeout(io Stdio, dst []byte, timeoutMs u32) (usize, bool) {
+	if len(dst) == 0 {
+		return 0, false
+	}
+	n, err := io.ReadStdinTimeout(dst, timeoutMs)
+	if err != nil || n == 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// CopyOSC52 copies `text` to the host system clipboard via terminal OSC 52
+// using bounded streaming base64 chunks (under 1 KiB of stack).
+func CopyOSC52(io Stdio, text const []byte) {
+	n := len(text)
+	if n == 0 || n > 48000 {
 		return
 	}
-	const b64Tbl = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-	tbl := const []byte(b64Tbl)
-	// Cap OSC 52 payload at 24 KiB to stay within every terminal's OSC limit
-	n := len(text)
-	if n > 24576 {
-		n = 24576
-	}
-	_ = WriteStdout(sys, const []byte("\x1b]52;c;"))
-	var chunk [512]byte
-	ci := usize(0)
+	b64 := const []byte("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+	_ = io.WriteStdout(const []byte("\x1b]52;c;"))
+
+	// Encode 576 input bytes (192*3) -> 768 base64 bytes per chunk (no mid-stream padding)
+	var chunkBuf [768]byte
 	i := usize(0)
-	for i < n {
-		b0 := u32(text[i])
-		var b1 u32 = 0
-		var b2 u32 = 0
-		rem := n - i
-		if rem > 1 {
-			b1 = u32(text[i+1])
+	for chunk := usize(0); chunk < 85 && i < n; chunk++ {
+		p := usize(0)
+		for step := usize(0); step < 192 && i+3 <= n; step++ {
+			v := (u32(text[i]) << 16) | (u32(text[i+1]) << 8) | u32(text[i+2])
+			chunkBuf[p] = b64[usize((v>>18)&63)]
+			chunkBuf[p+1] = b64[usize((v>>12)&63)]
+			chunkBuf[p+2] = b64[usize((v>>6)&63)]
+			chunkBuf[p+3] = b64[usize(v&63)]
+			p += 4
+			i += 3
 		}
-		if rem > 2 {
-			b2 = u32(text[i+2])
+		if p > 0 {
+			_ = io.WriteStdout(chunkBuf[:p])
 		}
-		triple := (b0 << 16) | (b1 << 8) | b2
-		chunk[ci] = tbl[usize((triple>>18)&0x3F)]
-		chunk[ci+1] = tbl[usize((triple>>12)&0x3F)]
-		if rem > 1 {
-			chunk[ci+2] = tbl[usize((triple>>6)&0x3F)]
-		} else {
-			chunk[ci+2] = '='
-		}
-		if rem > 2 {
-			chunk[ci+3] = tbl[usize(triple&0x3F)]
-		} else {
-			chunk[ci+3] = '='
-		}
-		ci += 4
-		if ci >= 508 {
-			_ = WriteStdout(sys, chunk[:ci])
-			ci = 0
-		}
-		i += 3
-	}
-	if ci > 0 {
-		_ = WriteStdout(sys, chunk[:ci])
-	}
-	_ = WriteStdout(sys, const []byte("\x07"))
-}
-
-func makeCPath(dst []byte, path const []byte) bool {
-	if len(path) == 0 || len(path)+1 > len(dst) {
-		return false
-	}
-	for i := usize(0); i < len(path); i++ {
-		dst[i] = path[i]
-	}
-	dst[len(path)] = 0
-	return true
-}
-
-// ReadFile reads an entire file into `dst`, returning (bytesRead, errno).
-// Returns (0, ErrNoEnt) when the file does not exist yet.
-func ReadFile(sys Syscall, path const []byte, dst []byte) (usize, i64) with Div, Unsafe {
-	var cpath [512]byte
-	if !makeCPath(cpath[:], path) {
-		return 0, 36 // ENAMETOOLONG
-	}
-	var fd i64 = 0
-	unsafe {
-		fd = sys.Raw6(SysOpenAt, AtFDCwd, ptrAddr(&cpath[0]), ORdOnly|OCloexec, 0, 0, 0)
-	}
-	if fd < 0 {
-		return 0, -fd
-	}
-	total := usize(0)
-	var errOut i64 = 0
-	for total < len(dst) {
-		var n i64 = 0
-		unsafe {
-			n = sys.Raw6(SysRead, u64(fd), slicePtr(dst[total:]), u64(len(dst)-total), 0, 0, 0)
-		}
-		if n < 0 {
-			errno := -n
-			if errno == ErrIntr {
-				continue
-			}
-			errOut = errno
+		if i+3 > n {
 			break
 		}
-		if n == 0 {
-			break
-		}
-		total += usize(n)
 	}
-	unsafe {
-		_ = sys.Raw6(SysClose, u64(fd), 0, 0, 0, 0, 0)
+	rem := n - i
+	if rem == 1 {
+		var tail [5]byte
+		v := u32(text[i]) << 16
+		tail[0] = b64[usize((v>>18)&63)]
+		tail[1] = b64[usize((v>>12)&63)]
+		tail[2] = '='
+		tail[3] = '='
+		tail[4] = 0x07
+		_ = io.WriteStdout(tail[:])
+	} else if rem == 2 {
+		var tail [5]byte
+		v := (u32(text[i]) << 16) | (u32(text[i+1]) << 8)
+		tail[0] = b64[usize((v>>18)&63)]
+		tail[1] = b64[usize((v>>12)&63)]
+		tail[2] = b64[usize((v>>6)&63)]
+		tail[3] = '='
+		tail[4] = 0x07
+		_ = io.WriteStdout(tail[:])
+	} else {
+		var bel [1]byte
+		bel[0] = 0x07
+		_ = io.WriteStdout(bel[:])
 	}
-	return total, errOut
 }
 
-// WriteFileAtomic writes `part1 + part2` to `<path>.edit.tmp`, calls fdatasync,
+// ReadFile reads `path` into `dst`, returning (bytesRead, err).
+func ReadFile(fs FS, path const []byte, dst []byte) (usize, error) {
+	if len(path) == 0 {
+		return 0, ErrNotFound
+	}
+	return fs.ReadFileInto(string(path), dst)
+}
+
+// WriteFileAtomic writes `part1 + part2` to `<path>.edit.tmp` with fdatasync,
 // and atomically renames over `path` so a crash can never truncate the file.
-func WriteFileAtomic(sys Syscall, path const []byte, part1 const []byte, part2 const []byte) i64 with Div, Unsafe {
-	var cpath [512]byte
+func WriteFileAtomic(fs FS, path const []byte, part1 const []byte, part2 const []byte) error {
 	var tmpPath [512]byte
-	if !makeCPath(cpath[:], path) {
-		return 36
-	}
 	suffix := const []byte(".edit.tmp")
-	if len(path)+len(suffix)+1 > len(tmpPath) {
-		return 36
+	if len(path) == 0 || len(path)+len(suffix) > len(tmpPath) {
+		return ErrIO
 	}
 	for i := usize(0); i < len(path); i++ {
 		tmpPath[i] = path[i]
@@ -335,41 +145,9 @@ func WriteFileAtomic(sys Syscall, path const []byte, part1 const []byte, part2 c
 	for i := usize(0); i < len(suffix); i++ {
 		tmpPath[len(path)+i] = suffix[i]
 	}
-	tmpPath[len(path)+len(suffix)] = 0
-
-	var fd i64 = 0
-	unsafe {
-		fd = sys.Raw6(SysOpenAt, AtFDCwd, ptrAddr(&tmpPath[0]), OWrOnly|OCreat|OTrunc|OCloexec, 0o644, 0, 0)
+	tmpStr := string(tmpPath[:len(path)+len(suffix)])
+	if err := fs.WriteFile2(tmpStr, part1, part2); err != nil {
+		return err
 	}
-	if fd < 0 {
-		return -fd
-	}
-	if e1 := WriteAllFD(sys, i32(fd), part1); e1 != 0 {
-		unsafe {
-			_ = sys.Raw6(SysClose, u64(fd), 0, 0, 0, 0, 0)
-		}
-		return e1
-	}
-	if e2 := WriteAllFD(sys, i32(fd), part2); e2 != 0 {
-		unsafe {
-			_ = sys.Raw6(SysClose, u64(fd), 0, 0, 0, 0, 0)
-		}
-		return e2
-	}
-	var fsErr i64 = 0
-	unsafe {
-		fsErr = sys.Raw6(SysFDataSync, u64(fd), 0, 0, 0, 0, 0)
-		_ = sys.Raw6(SysClose, u64(fd), 0, 0, 0, 0, 0)
-	}
-	if fsErr < 0 && -fsErr != 22 { // ignore EINVAL on special filesystems
-		return -fsErr
-	}
-	var ren i64 = 0
-	unsafe {
-		ren = sys.Raw6(SysRenameAt, AtFDCwd, ptrAddr(&tmpPath[0]), AtFDCwd, ptrAddr(&cpath[0]), 0, 0)
-	}
-	if ren < 0 {
-		return -ren
-	}
-	return 0
+	return fs.Rename(tmpStr, string(path))
 }

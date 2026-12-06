@@ -2,6 +2,8 @@
 // incremental syntax highlighter with multi-line comment state tracking.
 package syntax pure
 
+import "std/strings"
+
 const (
 	LangPlain    u8 = 0
 	LangFinCore  u8 = 1
@@ -26,43 +28,29 @@ const (
 	TokFunc    u8 = 10
 )
 
-func endsWith(path const []byte, suffix string) bool {
-	s := const []byte(suffix)
-	if len(path) < len(s) {
-		return false
-	}
-	off := len(path) - len(s)
-	for i := usize(0); i < len(s); i++ {
-		if path[off+i] != s[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func DetectLang(path const []byte) u8 {
-	if endsWith(path, ".fc") {
+	if strings.HasSuffixStr(path, ".fc") {
 		return LangFinCore
 	}
-	if endsWith(path, ".c") || endsWith(path, ".h") || endsWith(path, ".cpp") || endsWith(path, ".hpp") || endsWith(path, ".cc") {
+	if strings.HasSuffixStr(path, ".c") || strings.HasSuffixStr(path, ".h") || strings.HasSuffixStr(path, ".cpp") || strings.HasSuffixStr(path, ".hpp") || strings.HasSuffixStr(path, ".cc") {
 		return LangC
 	}
-	if endsWith(path, ".go") {
+	if strings.HasSuffixStr(path, ".go") {
 		return LangGo
 	}
-	if endsWith(path, ".rs") {
+	if strings.HasSuffixStr(path, ".rs") {
 		return LangRust
 	}
-	if endsWith(path, ".py") {
+	if strings.HasSuffixStr(path, ".py") {
 		return LangPython
 	}
-	if endsWith(path, ".json") {
+	if strings.HasSuffixStr(path, ".json") {
 		return LangJSON
 	}
-	if endsWith(path, ".md") || endsWith(path, ".markdown") {
+	if strings.HasSuffixStr(path, ".md") || strings.HasSuffixStr(path, ".markdown") {
 		return LangMarkdown
 	}
-	if endsWith(path, ".sh") || endsWith(path, ".bash") || endsWith(path, ".zsh") || endsWith(path, "Makefile") {
+	if strings.HasSuffixStr(path, ".sh") || strings.HasSuffixStr(path, ".bash") || strings.HasSuffixStr(path, ".zsh") || strings.HasSuffixStr(path, "Makefile") {
 		return LangShell
 	}
 	return LangPlain
@@ -112,147 +100,134 @@ func isHex(b byte) bool {
 	return isDigit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
-func eqWord(w const []byte, lit string) bool {
-	s := const []byte(lit)
-	if len(w) != len(s) {
-		return false
-	}
-	for i := usize(0); i < len(s); i++ {
-		if w[i] != s[i] {
-			return false
-		}
-	}
-	return true
-}
-
 func classifyWord(lang u8, w const []byte) u8 {
 	if lang == LangFinCore {
-		if eqWord(w, "package") || eqWord(w, "import") || eqWord(w, "func") || eqWord(w, "driver") ||
-			eqWord(w, "type") || eqWord(w, "struct") || eqWord(w, "enum") || eqWord(w, "trait") ||
-			eqWord(w, "effect") || eqWord(w, "handle") || eqWord(w, "resume") || eqWord(w, "with") ||
-			eqWord(w, "pure") || eqWord(w, "scoped") || eqWord(w, "linear") || eqWord(w, "const") ||
-			eqWord(w, "var") || eqWord(w, "if") || eqWord(w, "else") || eqWord(w, "for") ||
-			eqWord(w, "range") || eqWord(w, "match") || eqWord(w, "select") || eqWord(w, "case") ||
-			eqWord(w, "default") || eqWord(w, "return") || eqWord(w, "break") || eqWord(w, "continue") ||
-			eqWord(w, "defer") || eqWord(w, "scope") || eqWord(w, "unsafe") || eqWord(w, "extern") ||
-			eqWord(w, "export") || eqWord(w, "on") || eqWord(w, "where") || eqWord(w, "decreases") ||
-			eqWord(w, "comptime") || eqWord(w, "datalog") || eqWord(w, "flow") || eqWord(w, "using") ||
-			eqWord(w, "query") || eqWord(w, "true") || eqWord(w, "false") || eqWord(w, "nil") {
+		if strings.EqualStr(w, "package") || strings.EqualStr(w, "import") || strings.EqualStr(w, "func") || strings.EqualStr(w, "driver") ||
+			strings.EqualStr(w, "type") || strings.EqualStr(w, "struct") || strings.EqualStr(w, "enum") || strings.EqualStr(w, "trait") ||
+			strings.EqualStr(w, "effect") || strings.EqualStr(w, "handle") || strings.EqualStr(w, "resume") || strings.EqualStr(w, "with") ||
+			strings.EqualStr(w, "pure") || strings.EqualStr(w, "scoped") || strings.EqualStr(w, "linear") || strings.EqualStr(w, "const") ||
+			strings.EqualStr(w, "var") || strings.EqualStr(w, "if") || strings.EqualStr(w, "else") || strings.EqualStr(w, "for") ||
+			strings.EqualStr(w, "range") || strings.EqualStr(w, "match") || strings.EqualStr(w, "select") || strings.EqualStr(w, "case") ||
+			strings.EqualStr(w, "default") || strings.EqualStr(w, "return") || strings.EqualStr(w, "break") || strings.EqualStr(w, "continue") ||
+			strings.EqualStr(w, "defer") || strings.EqualStr(w, "scope") || strings.EqualStr(w, "unsafe") || strings.EqualStr(w, "extern") ||
+			strings.EqualStr(w, "export") || strings.EqualStr(w, "on") || strings.EqualStr(w, "where") || strings.EqualStr(w, "decreases") ||
+			strings.EqualStr(w, "comptime") || strings.EqualStr(w, "datalog") || strings.EqualStr(w, "flow") || strings.EqualStr(w, "using") ||
+			strings.EqualStr(w, "query") || strings.EqualStr(w, "true") || strings.EqualStr(w, "false") || strings.EqualStr(w, "nil") {
 			return TokKeyword
 		}
-		if eqWord(w, "u8") || eqWord(w, "u16") || eqWord(w, "u32") || eqWord(w, "u64") ||
-			eqWord(w, "i8") || eqWord(w, "i16") || eqWord(w, "i32") || eqWord(w, "i64") ||
-			eqWord(w, "f32") || eqWord(w, "f64") || eqWord(w, "usize") || eqWord(w, "isize") ||
-			eqWord(w, "bool") || eqWord(w, "byte") || eqWord(w, "string") || eqWord(w, "error") ||
-			eqWord(w, "any") || eqWord(w, "Stdio") || eqWord(w, "FS") || eqWord(w, "Env") ||
-			eqWord(w, "Net") || eqWord(w, "Clock") || eqWord(w, "Signals") || eqWord(w, "Syscall") ||
-			eqWord(w, "Mem") || eqWord(w, "Div") || eqWord(w, "Unsafe") || eqWord(w, "Exec") ||
-			eqWord(w, "Conn") || eqWord(w, "Listener") || eqWord(w, "Context") || eqWord(w, "Scope") ||
-			eqWord(w, "FiberScope") || eqWord(w, "ParScope") || eqWord(w, "Atomic") || eqWord(w, "Slot") {
+		if strings.EqualStr(w, "u8") || strings.EqualStr(w, "u16") || strings.EqualStr(w, "u32") || strings.EqualStr(w, "u64") ||
+			strings.EqualStr(w, "i8") || strings.EqualStr(w, "i16") || strings.EqualStr(w, "i32") || strings.EqualStr(w, "i64") ||
+			strings.EqualStr(w, "f32") || strings.EqualStr(w, "f64") || strings.EqualStr(w, "usize") || strings.EqualStr(w, "isize") ||
+			strings.EqualStr(w, "bool") || strings.EqualStr(w, "byte") || strings.EqualStr(w, "string") || strings.EqualStr(w, "error") ||
+			strings.EqualStr(w, "any") || strings.EqualStr(w, "Stdio") || strings.EqualStr(w, "FS") || strings.EqualStr(w, "Env") ||
+			strings.EqualStr(w, "Net") || strings.EqualStr(w, "Clock") || strings.EqualStr(w, "Signals") || strings.EqualStr(w, "Syscall") ||
+			strings.EqualStr(w, "Mem") || strings.EqualStr(w, "Div") || strings.EqualStr(w, "Unsafe") || strings.EqualStr(w, "Exec") ||
+			strings.EqualStr(w, "Conn") || strings.EqualStr(w, "Listener") || strings.EqualStr(w, "Context") || strings.EqualStr(w, "Scope") ||
+			strings.EqualStr(w, "FiberScope") || strings.EqualStr(w, "ParScope") || strings.EqualStr(w, "Atomic") || strings.EqualStr(w, "Slot") {
 			return TokType
 		}
-		if eqWord(w, "len") || eqWord(w, "cap") || eqWord(w, "copy") || eqWord(w, "formatTo") ||
-			eqWord(w, "bytesEqual") ||
-			eqWord(w, "slicePtr") || eqWord(w, "ptrAddr") || eqWord(w, "cstr") || eqWord(w, "panic") ||
-			eqWord(w, "min") || eqWord(w, "max") || eqWord(w, "grad") || eqWord(w, "jvp") ||
-			eqWord(w, "stopGrad") || eqWord(w, "embed") || eqWord(w, "embedBytes") ||
-			eqWord(w, "NewContext") || eqWord(w, "NewScope") || eqWord(w, "NewFiberScope") ||
-			eqWord(w, "NewParScope") || eqWord(w, "Cancelled") || eqWord(w, "spirvBytes") ||
-			eqWord(w, "wgslSource") || eqWord(w, "cFuncPtr") || eqWord(w, "mmioRead8") ||
-			eqWord(w, "mmioWrite8") || eqWord(w, "mmioRead32") || eqWord(w, "mmioWrite32") {
+		if strings.EqualStr(w, "len") || strings.EqualStr(w, "cap") || strings.EqualStr(w, "copy") || strings.EqualStr(w, "formatTo") ||
+			strings.EqualStr(w, "bytesEqual") ||
+			strings.EqualStr(w, "slicePtr") || strings.EqualStr(w, "ptrAddr") || strings.EqualStr(w, "cstr") || strings.EqualStr(w, "panic") ||
+			strings.EqualStr(w, "min") || strings.EqualStr(w, "max") || strings.EqualStr(w, "grad") || strings.EqualStr(w, "jvp") ||
+			strings.EqualStr(w, "stopGrad") || strings.EqualStr(w, "embed") || strings.EqualStr(w, "embedBytes") ||
+			strings.EqualStr(w, "NewContext") || strings.EqualStr(w, "NewScope") || strings.EqualStr(w, "NewFiberScope") ||
+			strings.EqualStr(w, "NewParScope") || strings.EqualStr(w, "Cancelled") || strings.EqualStr(w, "spirvBytes") ||
+			strings.EqualStr(w, "wgslSource") || strings.EqualStr(w, "cFuncPtr") || strings.EqualStr(w, "mmioRead8") ||
+			strings.EqualStr(w, "mmioWrite8") || strings.EqualStr(w, "mmioRead32") || strings.EqualStr(w, "mmioWrite32") {
 			return TokBuiltin
 		}
 		return TokNormal
 	}
 	if lang == LangC {
-		if eqWord(w, "if") || eqWord(w, "else") || eqWord(w, "for") || eqWord(w, "while") ||
-			eqWord(w, "do") || eqWord(w, "switch") || eqWord(w, "case") || eqWord(w, "default") ||
-			eqWord(w, "return") || eqWord(w, "break") || eqWord(w, "continue") || eqWord(w, "goto") ||
-			eqWord(w, "struct") || eqWord(w, "union") || eqWord(w, "enum") || eqWord(w, "typedef") ||
-			eqWord(w, "static") || eqWord(w, "extern") || eqWord(w, "const") || eqWord(w, "volatile") ||
-			eqWord(w, "inline") || eqWord(w, "sizeof") || eqWord(w, "class") || eqWord(w, "namespace") ||
-			eqWord(w, "template") || eqWord(w, "auto") || eqWord(w, "true") || eqWord(w, "false") ||
-			eqWord(w, "NULL") || eqWord(w, "nullptr") {
+		if strings.EqualStr(w, "if") || strings.EqualStr(w, "else") || strings.EqualStr(w, "for") || strings.EqualStr(w, "while") ||
+			strings.EqualStr(w, "do") || strings.EqualStr(w, "switch") || strings.EqualStr(w, "case") || strings.EqualStr(w, "default") ||
+			strings.EqualStr(w, "return") || strings.EqualStr(w, "break") || strings.EqualStr(w, "continue") || strings.EqualStr(w, "goto") ||
+			strings.EqualStr(w, "struct") || strings.EqualStr(w, "union") || strings.EqualStr(w, "enum") || strings.EqualStr(w, "typedef") ||
+			strings.EqualStr(w, "static") || strings.EqualStr(w, "extern") || strings.EqualStr(w, "const") || strings.EqualStr(w, "volatile") ||
+			strings.EqualStr(w, "inline") || strings.EqualStr(w, "sizeof") || strings.EqualStr(w, "class") || strings.EqualStr(w, "namespace") ||
+			strings.EqualStr(w, "template") || strings.EqualStr(w, "auto") || strings.EqualStr(w, "true") || strings.EqualStr(w, "false") ||
+			strings.EqualStr(w, "NULL") || strings.EqualStr(w, "nullptr") {
 			return TokKeyword
 		}
-		if eqWord(w, "void") || eqWord(w, "char") || eqWord(w, "short") || eqWord(w, "int") ||
-			eqWord(w, "long") || eqWord(w, "float") || eqWord(w, "double") || eqWord(w, "unsigned") ||
-			eqWord(w, "signed") || eqWord(w, "bool") || eqWord(w, "size_t") || eqWord(w, "ssize_t") ||
-			eqWord(w, "uint8_t") || eqWord(w, "uint16_t") || eqWord(w, "uint32_t") || eqWord(w, "uint64_t") ||
-			eqWord(w, "int8_t") || eqWord(w, "int16_t") || eqWord(w, "int32_t") || eqWord(w, "int64_t") {
+		if strings.EqualStr(w, "void") || strings.EqualStr(w, "char") || strings.EqualStr(w, "short") || strings.EqualStr(w, "int") ||
+			strings.EqualStr(w, "long") || strings.EqualStr(w, "float") || strings.EqualStr(w, "double") || strings.EqualStr(w, "unsigned") ||
+			strings.EqualStr(w, "signed") || strings.EqualStr(w, "bool") || strings.EqualStr(w, "size_t") || strings.EqualStr(w, "ssize_t") ||
+			strings.EqualStr(w, "uint8_t") || strings.EqualStr(w, "uint16_t") || strings.EqualStr(w, "uint32_t") || strings.EqualStr(w, "uint64_t") ||
+			strings.EqualStr(w, "int8_t") || strings.EqualStr(w, "int16_t") || strings.EqualStr(w, "int32_t") || strings.EqualStr(w, "int64_t") {
 			return TokType
 		}
 		return TokNormal
 	}
 	if lang == LangGo {
-		if eqWord(w, "package") || eqWord(w, "import") || eqWord(w, "func") || eqWord(w, "type") ||
-			eqWord(w, "struct") || eqWord(w, "interface") || eqWord(w, "map") || eqWord(w, "chan") ||
-			eqWord(w, "var") || eqWord(w, "const") || eqWord(w, "if") || eqWord(w, "else") ||
-			eqWord(w, "for") || eqWord(w, "range") || eqWord(w, "switch") || eqWord(w, "case") ||
-			eqWord(w, "default") || eqWord(w, "select") || eqWord(w, "return") || eqWord(w, "break") ||
-			eqWord(w, "continue") || eqWord(w, "defer") || eqWord(w, "go") || eqWord(w, "true") ||
-			eqWord(w, "false") || eqWord(w, "nil") {
+		if strings.EqualStr(w, "package") || strings.EqualStr(w, "import") || strings.EqualStr(w, "func") || strings.EqualStr(w, "type") ||
+			strings.EqualStr(w, "struct") || strings.EqualStr(w, "interface") || strings.EqualStr(w, "map") || strings.EqualStr(w, "chan") ||
+			strings.EqualStr(w, "var") || strings.EqualStr(w, "const") || strings.EqualStr(w, "if") || strings.EqualStr(w, "else") ||
+			strings.EqualStr(w, "for") || strings.EqualStr(w, "range") || strings.EqualStr(w, "switch") || strings.EqualStr(w, "case") ||
+			strings.EqualStr(w, "default") || strings.EqualStr(w, "select") || strings.EqualStr(w, "return") || strings.EqualStr(w, "break") ||
+			strings.EqualStr(w, "continue") || strings.EqualStr(w, "defer") || strings.EqualStr(w, "go") || strings.EqualStr(w, "true") ||
+			strings.EqualStr(w, "false") || strings.EqualStr(w, "nil") {
 			return TokKeyword
 		}
-		if eqWord(w, "int") || eqWord(w, "int64") || eqWord(w, "int32") || eqWord(w, "uint") ||
-			eqWord(w, "uint64") || eqWord(w, "uint32") || eqWord(w, "byte") || eqWord(w, "rune") ||
-			eqWord(w, "bool") || eqWord(w, "string") || eqWord(w, "error") || eqWord(w, "float64") ||
-			eqWord(w, "float32") || eqWord(w, "any") {
+		if strings.EqualStr(w, "int") || strings.EqualStr(w, "int64") || strings.EqualStr(w, "int32") || strings.EqualStr(w, "uint") ||
+			strings.EqualStr(w, "uint64") || strings.EqualStr(w, "uint32") || strings.EqualStr(w, "byte") || strings.EqualStr(w, "rune") ||
+			strings.EqualStr(w, "bool") || strings.EqualStr(w, "string") || strings.EqualStr(w, "error") || strings.EqualStr(w, "float64") ||
+			strings.EqualStr(w, "float32") || strings.EqualStr(w, "any") {
 			return TokType
 		}
 		return TokNormal
 	}
 	if lang == LangRust {
-		if eqWord(w, "fn") || eqWord(w, "let") || eqWord(w, "mut") || eqWord(w, "pub") ||
-			eqWord(w, "struct") || eqWord(w, "enum") || eqWord(w, "trait") || eqWord(w, "impl") ||
-			eqWord(w, "use") || eqWord(w, "mod") || eqWord(w, "if") || eqWord(w, "else") ||
-			eqWord(w, "match") || eqWord(w, "for") || eqWord(w, "in") || eqWord(w, "while") ||
-			eqWord(w, "loop") || eqWord(w, "return") || eqWord(w, "break") || eqWord(w, "continue") ||
-			eqWord(w, "unsafe") || eqWord(w, "const") || eqWord(w, "static") || eqWord(w, "where") ||
-			eqWord(w, "async") || eqWord(w, "await") || eqWord(w, "true") || eqWord(w, "false") ||
-			eqWord(w, "self") || eqWord(w, "Self") {
+		if strings.EqualStr(w, "fn") || strings.EqualStr(w, "let") || strings.EqualStr(w, "mut") || strings.EqualStr(w, "pub") ||
+			strings.EqualStr(w, "struct") || strings.EqualStr(w, "enum") || strings.EqualStr(w, "trait") || strings.EqualStr(w, "impl") ||
+			strings.EqualStr(w, "use") || strings.EqualStr(w, "mod") || strings.EqualStr(w, "if") || strings.EqualStr(w, "else") ||
+			strings.EqualStr(w, "match") || strings.EqualStr(w, "for") || strings.EqualStr(w, "in") || strings.EqualStr(w, "while") ||
+			strings.EqualStr(w, "loop") || strings.EqualStr(w, "return") || strings.EqualStr(w, "break") || strings.EqualStr(w, "continue") ||
+			strings.EqualStr(w, "unsafe") || strings.EqualStr(w, "const") || strings.EqualStr(w, "static") || strings.EqualStr(w, "where") ||
+			strings.EqualStr(w, "async") || strings.EqualStr(w, "await") || strings.EqualStr(w, "true") || strings.EqualStr(w, "false") ||
+			strings.EqualStr(w, "self") || strings.EqualStr(w, "Self") {
 			return TokKeyword
 		}
-		if eqWord(w, "u8") || eqWord(w, "u16") || eqWord(w, "u32") || eqWord(w, "u64") ||
-			eqWord(w, "i8") || eqWord(w, "i16") || eqWord(w, "i32") || eqWord(w, "i64") ||
-			eqWord(w, "f32") || eqWord(w, "f64") || eqWord(w, "usize") || eqWord(w, "isize") ||
-			eqWord(w, "bool") || eqWord(w, "char") || eqWord(w, "str") || eqWord(w, "String") ||
-			eqWord(w, "Vec") || eqWord(w, "Option") || eqWord(w, "Result") {
+		if strings.EqualStr(w, "u8") || strings.EqualStr(w, "u16") || strings.EqualStr(w, "u32") || strings.EqualStr(w, "u64") ||
+			strings.EqualStr(w, "i8") || strings.EqualStr(w, "i16") || strings.EqualStr(w, "i32") || strings.EqualStr(w, "i64") ||
+			strings.EqualStr(w, "f32") || strings.EqualStr(w, "f64") || strings.EqualStr(w, "usize") || strings.EqualStr(w, "isize") ||
+			strings.EqualStr(w, "bool") || strings.EqualStr(w, "char") || strings.EqualStr(w, "str") || strings.EqualStr(w, "String") ||
+			strings.EqualStr(w, "Vec") || strings.EqualStr(w, "Option") || strings.EqualStr(w, "Result") {
 			return TokType
 		}
 		return TokNormal
 	}
 	if lang == LangPython {
-		if eqWord(w, "def") || eqWord(w, "class") || eqWord(w, "import") || eqWord(w, "from") ||
-			eqWord(w, "as") || eqWord(w, "if") || eqWord(w, "elif") || eqWord(w, "else") ||
-			eqWord(w, "for") || eqWord(w, "in") || eqWord(w, "while") || eqWord(w, "return") ||
-			eqWord(w, "yield") || eqWord(w, "break") || eqWord(w, "continue") || eqWord(w, "pass") ||
-			eqWord(w, "try") || eqWord(w, "except") || eqWord(w, "finally") || eqWord(w, "with") ||
-			eqWord(w, "lambda") || eqWord(w, "and") || eqWord(w, "or") || eqWord(w, "not") ||
-			eqWord(w, "is") || eqWord(w, "async") || eqWord(w, "await") || eqWord(w, "True") ||
-			eqWord(w, "False") || eqWord(w, "None") {
+		if strings.EqualStr(w, "def") || strings.EqualStr(w, "class") || strings.EqualStr(w, "import") || strings.EqualStr(w, "from") ||
+			strings.EqualStr(w, "as") || strings.EqualStr(w, "if") || strings.EqualStr(w, "elif") || strings.EqualStr(w, "else") ||
+			strings.EqualStr(w, "for") || strings.EqualStr(w, "in") || strings.EqualStr(w, "while") || strings.EqualStr(w, "return") ||
+			strings.EqualStr(w, "yield") || strings.EqualStr(w, "break") || strings.EqualStr(w, "continue") || strings.EqualStr(w, "pass") ||
+			strings.EqualStr(w, "try") || strings.EqualStr(w, "except") || strings.EqualStr(w, "finally") || strings.EqualStr(w, "with") ||
+			strings.EqualStr(w, "lambda") || strings.EqualStr(w, "and") || strings.EqualStr(w, "or") || strings.EqualStr(w, "not") ||
+			strings.EqualStr(w, "is") || strings.EqualStr(w, "async") || strings.EqualStr(w, "await") || strings.EqualStr(w, "True") ||
+			strings.EqualStr(w, "False") || strings.EqualStr(w, "None") {
 			return TokKeyword
 		}
-		if eqWord(w, "int") || eqWord(w, "float") || eqWord(w, "str") || eqWord(w, "bool") ||
-			eqWord(w, "list") || eqWord(w, "dict") || eqWord(w, "set") || eqWord(w, "tuple") ||
-			eqWord(w, "bytes") {
+		if strings.EqualStr(w, "int") || strings.EqualStr(w, "float") || strings.EqualStr(w, "str") || strings.EqualStr(w, "bool") ||
+			strings.EqualStr(w, "list") || strings.EqualStr(w, "dict") || strings.EqualStr(w, "set") || strings.EqualStr(w, "tuple") ||
+			strings.EqualStr(w, "bytes") {
 			return TokType
 		}
 		return TokNormal
 	}
 	if lang == LangJSON {
-		if eqWord(w, "true") || eqWord(w, "false") || eqWord(w, "null") {
+		if strings.EqualStr(w, "true") || strings.EqualStr(w, "false") || strings.EqualStr(w, "null") {
 			return TokKeyword
 		}
 		return TokNormal
 	}
 	if lang == LangShell {
-		if eqWord(w, "if") || eqWord(w, "then") || eqWord(w, "else") || eqWord(w, "elif") ||
-			eqWord(w, "fi") || eqWord(w, "for") || eqWord(w, "in") || eqWord(w, "do") ||
-			eqWord(w, "done") || eqWord(w, "while") || eqWord(w, "case") || eqWord(w, "esac") ||
-			eqWord(w, "function") || eqWord(w, "export") || eqWord(w, "local") || eqWord(w, "set") ||
-			eqWord(w, "return") || eqWord(w, "exit") || eqWord(w, "echo") || eqWord(w, "true") ||
-			eqWord(w, "false") {
+		if strings.EqualStr(w, "if") || strings.EqualStr(w, "then") || strings.EqualStr(w, "else") || strings.EqualStr(w, "elif") ||
+			strings.EqualStr(w, "fi") || strings.EqualStr(w, "for") || strings.EqualStr(w, "in") || strings.EqualStr(w, "do") ||
+			strings.EqualStr(w, "done") || strings.EqualStr(w, "while") || strings.EqualStr(w, "case") || strings.EqualStr(w, "esac") ||
+			strings.EqualStr(w, "function") || strings.EqualStr(w, "export") || strings.EqualStr(w, "local") || strings.EqualStr(w, "set") ||
+			strings.EqualStr(w, "return") || strings.EqualStr(w, "exit") || strings.EqualStr(w, "echo") || strings.EqualStr(w, "true") ||
+			strings.EqualStr(w, "false") {
 			return TokKeyword
 		}
 		return TokNormal

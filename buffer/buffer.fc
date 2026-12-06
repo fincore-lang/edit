@@ -338,41 +338,68 @@ func (g *GapBuf) NextWord(pos usize) usize {
 }
 
 // ---------------------------------------------------------------------------
-// LineIndex: fast line-offset table over caller-owned []u32
+// LineIndex: fast line-offset table packed as little-endian u32s in caller-owned []byte
+// (carved directly from a boot-time slab via std/arena.AllocBytes with zero stack cost).
 
 type LineIndex struct {
-	starts  []u32
+	starts  []byte
+	maxRows usize
 	count   usize
+	baseOff usize
+	winEnd  usize
 	version u64
 	valid   bool
 }
 
-func NewLineIndex(backing []u32) LineIndex {
+func NewLineIndex(backing []byte) LineIndex {
 	return LineIndex{
 		starts:  backing,
+		maxRows: len(backing) / 4,
 		count:   0,
 		version: 0,
 		valid:   false,
 	}
 }
 
-func (li *LineIndex) Sync(g *GapBuf) {
-	if li.valid && li.version == g.version {
+func (li const *LineIndex) getStart(row usize) usize {
+	off := row * 4
+	if off+4 > len(li.starts) {
+		return li.baseOff
+	}
+	v := u32(li.starts[off]) | (u32(li.starts[off+1]) << 8) | (u32(li.starts[off+2]) << 16) | (u32(li.starts[off+3]) << 24)
+	return li.baseOff + usize(v)
+}
+
+func (li *LineIndex) putStart(row usize, val u32) {
+	off := row * 4
+	if off+4 > len(li.starts) {
 		return
 	}
+	li.starts[off] = byte(val & 0xFF)
+	li.starts[off+1] = byte((val >> 8) & 0xFF)
+	li.starts[off+2] = byte((val >> 16) & 0xFF)
+	li.starts[off+3] = byte((val >> 24) & 0xFF)
+}
+
+func (li *LineIndex) Sync(g *GapBuf) {
+	if li.valid && li.version == g.version && li.baseOff == 0 {
+		return
+	}
+	li.baseOff = 0
+	li.winEnd = g.Len()
 	li.count = 0
-	if len(li.starts) == 0 {
+	if li.maxRows == 0 {
 		li.version = g.version
 		li.valid = true
 		return
 	}
-	li.starts[0] = 0
+	li.putStart(0, 0)
 	li.count = 1
 	n := g.Len()
 	for i := usize(0); i < n; i++ {
 		if g.ByteAt(i) == '\n' {
-			if li.count < len(li.starts) {
-				li.starts[li.count] = u32(i + 1)
+			if li.count < li.maxRows {
+				li.putStart(li.count, u32(i+1))
 				li.count++
 			}
 		}
@@ -391,11 +418,11 @@ func (li *LineIndex) LineCount() usize {
 func (li *LineIndex) LineStart(row usize) usize {
 	if row >= li.count {
 		if li.count == 0 {
-			return 0
+			return li.baseOff
 		}
-		return usize(li.starts[li.count-1])
+		return li.getStart(li.count - 1)
 	}
-	return usize(li.starts[row])
+	return li.getStart(row)
 }
 
 // LineEnd returns the byte offset of the newline (or EOF) ending `row` (excluding '\r'/'\n').
@@ -403,7 +430,7 @@ func (li *LineIndex) LineEnd(g *GapBuf, row usize) usize {
 	n := g.Len()
 	var end usize = n
 	if row+1 < li.count {
-		end = usize(li.starts[row+1])
+		end = li.getStart(row + 1)
 		if end > 0 && g.ByteAt(end-1) == '\n' {
 			end--
 		}
@@ -417,7 +444,7 @@ func (li *LineIndex) LineEnd(g *GapBuf, row usize) usize {
 // LineRawEnd returns the end including trailing '\n' (for whole-line deletion/duplication).
 func (li *LineIndex) LineRawEnd(g *GapBuf, row usize) usize {
 	if row+1 < li.count {
-		return usize(li.starts[row+1])
+		return li.getStart(row + 1)
 	}
 	return g.Len()
 }
@@ -425,19 +452,22 @@ func (li *LineIndex) LineRawEnd(g *GapBuf, row usize) usize {
 // OffsetToRowCol maps a byte offset to (0-based row, byte col within row) in O(log N).
 func (li *LineIndex) OffsetToRowCol(pos usize) (usize, usize) {
 	if li.count <= 1 {
-		return 0, pos
+		if pos <= li.baseOff {
+			return 0, 0
+		}
+		return 0, pos - li.baseOff
 	}
 	lo := usize(0)
 	hi := li.count
 	for step := usize(0); step < 64 && lo+1 < hi; step++ {
 		mid := lo + (hi-lo)/2
-		if usize(li.starts[mid]) <= pos {
+		if li.getStart(mid) <= pos {
 			lo = mid
 		} else {
 			hi = mid
 		}
 	}
-	start := usize(li.starts[lo])
+	start := li.getStart(lo)
 	if pos < start {
 		return lo, 0
 	}
