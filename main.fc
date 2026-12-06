@@ -4,7 +4,7 @@
 //   edit [file[:line]]
 //   edit --version
 //   edit --help
-package main with Stdio, FS, Env, Exec, Mem, Div
+package main with Stdio, FS, Env, Exec, Mem, Guarded
 
 import (
 	"std/strings"
@@ -779,7 +779,7 @@ func scanWorkspaceIndex(fs FS, ed *core.Editor, scratch []byte) {
 	ed.RefreshDatalogMetrics()
 }
 
-driver func main(io Stdio, fs FS, env Env, ex Exec, mem Mem) error with Div {
+func main(io Stdio, fs FS, env Env, ex Exec, mem Mem) error with Guarded {
 	// Parse CLI arguments
 	var fileArg [core.MaxFileNameLen]byte
 	fileArgLen := usize(0)
@@ -927,7 +927,8 @@ driver func main(io Stdio, fs FS, env Env, ex Exec, mem Mem) error with Div {
 		// Drain incoming LSP diagnostics / hover / definition / references replies
 		if lspReady && lspCli.Active {
 			if lspCli.ReadAvailable() {
-				for lspCli.NextMessage(&ed.Diags, &ed.Refs, &lspSyms, &lspMsg) {
+				// Bounded per-frame LSP drain (max 256 msgs/frame) prevents UI starvation under LSP floods
+				for msgStep := usize(0); msgStep < 256 && lspCli.NextMessage(&ed.Diags, &ed.Refs, &lspSyms, &lspMsg); msgStep++ {
 					ed.ApplyLspMsg(&lspMsg)
 					if ed.WantOpenFile {
 						openTargetFile(&ed, &lspCli, fs, env, st.PageData[:], st.FrameBuf[:], st.LspScratch[:], st.LspOut[:])
@@ -973,7 +974,7 @@ driver func main(io Stdio, fs FS, env Env, ex Exec, mem Mem) error with Div {
 			nIn = term.ReadStdin(io, inBuf[:])
 		}
 		pos := usize(0)
-		for pos < nIn {
+		for step := usize(0); step < nIn && pos < nIn; step++ {
 			ev, consumed := input.ParseNext(inBuf[pos:nIn])
 			if consumed == 0 {
 				break

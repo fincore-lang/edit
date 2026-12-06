@@ -138,7 +138,8 @@ func detectLineCaps(line const []byte) u16 {
 	if strings.ContainsStr(line, " Mem") || strings.ContainsStr(line, ",Mem") || strings.ContainsStr(line, "(Mem") {
 		caps |= CapMem
 	}
-	if strings.ContainsStr(line, "with Div") || strings.ContainsStr(line, ", Div") {
+	if strings.ContainsStr(line, "with Div") || strings.ContainsStr(line, ", Div") ||
+		strings.ContainsStr(line, "with Guarded") || strings.ContainsStr(line, ", Guarded") {
 		caps |= CapDiv
 	}
 	if strings.ContainsStr(line, "unsafe") || strings.ContainsStr(line, "Unsafe") {
