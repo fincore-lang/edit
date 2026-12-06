@@ -24,6 +24,7 @@ jobs:
           set -euo pipefail
           finc version
           finc check --deny-warnings ./buffer
+          finc check --deny-warnings ./core
           finc check --deny-warnings ./syntax
           finc check --deny-warnings ./input
           finc check --deny-warnings ./render
@@ -35,7 +36,7 @@ jobs:
           finc test -v ./render
           finc test -v ./lsp
           finc test -v .
-          finc build --deny-warnings -o /tmp/edit .
+          finc build --deny-warnings --max-stack=4194304 -o /tmp/edit .
           /tmp/edit --version
           /tmp/edit --help
           python3 -c '
