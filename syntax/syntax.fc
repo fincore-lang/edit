@@ -105,7 +105,7 @@ func classifyWord(lang u8, w const []byte) u8 {
 		if strings.EqualStr(w, "package") || strings.EqualStr(w, "import") || strings.EqualStr(w, "func") ||
 			strings.EqualStr(w, "type") || strings.EqualStr(w, "struct") || strings.EqualStr(w, "enum") || strings.EqualStr(w, "trait") ||
 			strings.EqualStr(w, "effect") || strings.EqualStr(w, "handle") || strings.EqualStr(w, "resume") || strings.EqualStr(w, "with") ||
-			strings.EqualStr(w, "pure") || strings.EqualStr(w, "scoped") || strings.EqualStr(w, "linear") || strings.EqualStr(w, "const") ||
+			strings.EqualStr(w, "pure") || strings.EqualStr(w, "scoped") || strings.EqualStr(w, "linear") || strings.EqualStr(w, "capability") || strings.EqualStr(w, "const") ||
 			strings.EqualStr(w, "var") || strings.EqualStr(w, "if") || strings.EqualStr(w, "else") || strings.EqualStr(w, "for") ||
 			strings.EqualStr(w, "range") || strings.EqualStr(w, "match") || strings.EqualStr(w, "select") || strings.EqualStr(w, "case") ||
 			strings.EqualStr(w, "default") || strings.EqualStr(w, "return") || strings.EqualStr(w, "break") || strings.EqualStr(w, "continue") ||
