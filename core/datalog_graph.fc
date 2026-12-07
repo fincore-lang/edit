@@ -138,8 +138,7 @@ func detectLineCaps(line const []byte) u16 {
 	if strings.ContainsStr(line, " Mem") || strings.ContainsStr(line, ",Mem") || strings.ContainsStr(line, "(Mem") {
 		caps |= CapMem
 	}
-	if strings.ContainsStr(line, "with Div") || strings.ContainsStr(line, ", Div") ||
-		strings.ContainsStr(line, "with Guarded") || strings.ContainsStr(line, ", Guarded") {
+	if strings.ContainsStr(line, "with Guarded") || strings.ContainsStr(line, ", Guarded") {
 		caps |= CapDiv
 	}
 	if strings.ContainsStr(line, "unsafe") || strings.ContainsStr(line, "Unsafe") {
@@ -506,7 +505,7 @@ func FormatCaps(caps u16, dst []byte) usize {
 		pos = appendCapTag(dst, pos, "Mem")
 	}
 	if (caps & CapDiv) != 0 {
-		pos = appendCapTag(dst, pos, "Div")
+		pos = appendCapTag(dst, pos, "Guarded")
 	}
 	return pos
 }
@@ -543,7 +542,7 @@ func ParseCapFlag(q const []byte) u16 {
 	if strings.EqualFoldStr(q, "mem") {
 		return CapMem
 	}
-	if strings.EqualFoldStr(q, "div") {
+	if strings.EqualFoldStr(q, "guarded") || strings.EqualFoldStr(q, "div") {
 		return CapDiv
 	}
 	if strings.EqualFoldStr(q, "unsafe") {
