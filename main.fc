@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	EditVersion = "0.3.0"
+	EditVersion = "0.4.2"
 )
 
 // parseFileArg splits "path/to/file.fc:42" into (path, lineNumber).
