@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>fincore-edit · WASM 3.0 + JSPI + FinCore LSP</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #1e1e2e; color: #cdd6f4;
+    font-family: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+    display: flex; flex-direction: column;
+  }
+  #topbar {
+    height: 36px; flex: 0 0 36px;
+    background: #181825; border-bottom: 1px solid #313244;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 12px; gap: 10px; font-size: 12px; user-select: none;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .pill {
+    background: #89b4fa22; color: #89b4fa; border: 1px solid #89b4fa55;
+    border-radius: 999px; padding: 2px 8px; font-weight: 700; font-size: 11px;
+  }
+  .pill.ok { background: #a6e3a122; color: #a6e3a1; border-color: #a6e3a155; }
+  .pill.lsp { background: #cba6f722; color: #cba6f7; border-color: #cba6f755; }
+  .pill.warn { background: #f9e2af22; color: #f9e2af; border-color: #f9e2af55; }
+  .actions { display: flex; align-items: center; gap: 5px; overflow-x: auto; }
+  select, button {
+    background: #313244; color: #cdd6f4; border: 1px solid #45475a;
+    border-radius: 5px; padding: 4px 8px; font: inherit; font-size: 11px;
+    cursor: pointer; white-space: nowrap;
+  }
+  button:hover, select:hover { background: #45475a; }
+  #termWrap {
+    position: relative; flex: 1; width: 100%; overflow: hidden;
+    background: #1e1e2e; cursor: text;
+  }
+  #term {
+    display: block; width: 100%; height: 100%; outline: none;
+  }
+  #banner {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: #1e1e2eee; color: #cdd6f4; font-size: 14px; z-index: 10;
+    flex-direction: column; gap: 10px; padding: 24px; text-align: center;
+  }
+  #banner.hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="topbar">
+  <div class="brand">
+    <span class="pill">FINCORE EDIT</span>
+    <span id="jspiBadge" class="pill">WASM 3.0 + JSPI</span>
+    <span id="lspBadge" class="pill lsp">LSP: booting...</span>
+    <select id="fileSelect" title="Switch file in workspace"></select>
+  </div>
+  <div class="actions">
+    <button id="btnPalette" title="Command Palette (Ctrl+P)">Ctrl+P</button>
+    <button id="btnHover" title="LSP Hover: type, effects, WCSE stack (Alt+K)">Alt+K Hover</button>
+    <button id="btnDef" title="LSP Go to Definition (F12 / Alt+G)">F12 Def</button>
+    <button id="btnRefs" title="LSP Find References (Alt+R)">Alt+R Refs</button>
+    <button id="btnDatalog" title="Datalog CodeGraph (Ctrl+P then ?)">? Datalog</button>
+    <button id="btnFind" title="Live Search (Ctrl+F)">Ctrl+F</button>
+    <button id="btnSave" title="Save to Browser KV (Ctrl+S)">Ctrl+S</button>
+  </div>
+</div>
+<div id="termWrap">
+  <canvas id="term" tabindex="0"></canvas>
+  <div id="banner">
+    <div id="bannerTitle">Booting edit.wasm + finc_lsp.wasm (Web Worker)...</div>
+    <div id="bannerSub" style="color:#a6adc8;font-size:12px">100% client-side FinCore compiler LSP + TrueColor editor over WASM 3.0 + JSPI</div>
+  </div>
+</div>
+
+<script type="module">
+import { runFinCore } from "./finc_host.mjs";
+
+const canvas = document.getElementById("term");
+const ctx = canvas.getContext("2d", { alpha: false });
+const wrap = document.getElementById("termWrap");
+const banner = document.getElementById("banner");
+const bannerTitle = document.getElementById("bannerTitle");
+const bannerSub = document.getElementById("bannerSub");
+const jspiBadge = document.getElementById("jspiBadge");
+const lspBadge = document.getElementById("lspBadge");
+const fileSelect = document.getElementById("fileSelect");
+
+const FONT_SIZE = 14;
+const LINE_H = 20;
+const FONT_FAMILY = 'ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace';
+const DEF_FG = "#cdd6f4";
+const DEF_BG = "#1e1e2e";
+
+let dpr = Math.max(1, window.devicePixelRatio || 1);
+let cellW = 8.4;
+let rows = 36;
+let cols = 110;
+
+function measureCell() {
+  ctx.font = `${FONT_SIZE}px ${FONT_FAMILY}`;
+  cellW = ctx.measureText("M").width;
+}
+
+// Terminal cell grid
+let grid = [];
+let curR = 0, curC = 0;
+let curVisible = true;
+let curFg = DEF_FG, curBg = DEF_BG;
+let curBold = false, curItalic = false, curUnder = false, curRev = false;
+let syncBatch = false;
+
+function allocGrid(r, c) {
+  rows = Math.max(8, r);
+  cols = Math.max(20, c);
+  grid = new Array(rows);
+  for (let y = 0; y < rows; y++) {
+    const row = new Array(cols);
+    for (let x = 0; x < cols; x++) {
+      row[x] = { ch: " ", fg: DEF_FG, bg: DEF_BG, b: false, i: false, u: false };
+    }
+    grid[y] = row;
+  }
+  curR = Math.min(curR, rows - 1);
+  curC = Math.min(curC, cols - 1);
+}
+
+function clearLineFrom(r, c) {
+  if (r < 0 || r >= rows) return;
+  const row = grid[r];
+  const bg = curRev ? curFg : curBg;
+  const fg = curRev ? curBg : curFg;
+  for (let x = Math.max(0, c); x < cols; x++) {
+    row[x].ch = " "; row[x].fg = fg; row[x].bg = bg;
+    row[x].b = false; row[x].i = false; row[x].u = false;
+  }
+}
+
+function applySgr(params) {
+  if (params.length === 0) params = [0];
+  for (let i = 0; i < params.length; i++) {
+    const p = params[i] | 0;
+    if (p === 0) {
+      curFg = DEF_FG; curBg = DEF_BG;
+      curBold = false; curItalic = false; curUnder = false; curRev = false;
+    } else if (p === 1) curBold = true;
+    else if (p === 2) curBold = false;
+    else if (p === 3) curItalic = true;
+    else if (p === 4) curUnder = true;
+    else if (p === 7) curRev = true;
+    else if (p === 22) curBold = false;
+    else if (p === 23) curItalic = false;
+    else if (p === 24) curUnder = false;
+    else if (p === 27) curRev = false;
+    else if (p === 39) curFg = DEF_FG;
+    else if (p === 49) curBg = DEF_BG;
+    else if (p === 38 && params[i + 1] === 2 && i + 4 < params.length) {
+      curFg = `rgb(${params[i + 2]},${params[i + 3]},${params[i + 4]})`;
+      i += 4;
+    } else if (p === 48 && params[i + 1] === 2 && i + 4 < params.length) {
+      curBg = `rgb(${params[i + 2]},${params[i + 3]},${params[i + 4]})`;
+      i += 4;
+    }
+  }
+}
+
+let escState = 0;
+let csiBuf = "";
+
+function feedAnsi(text) {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const code = text.charCodeAt(i);
+    if (escState === 0) {
+      if (code === 0x1b) { escState = 1; continue; }
+      if (code === 0x0d) { curC = 0; continue; }
+      if (code === 0x0a) { if (curR + 1 < rows) curR++; continue; }
+      if (code === 0x08) { if (curC > 0) curC--; continue; }
+      if (code === 0x09) { curC = Math.min(cols - 1, (curC + 4) & ~3); continue; }
+      if (code < 0x20) continue;
+      if (curR >= 0 && curR < rows && curC >= 0 && curC < cols) {
+        const cell = grid[curR][curC];
+        cell.ch = ch;
+        cell.fg = curRev ? curBg : curFg;
+        cell.bg = curRev ? curFg : curBg;
+        cell.b = curBold;
+        cell.i = curItalic;
+        cell.u = curUnder;
+      }
+      curC++;
+      continue;
+    }
+    if (escState === 1) {
+      if (ch === "[") { escState = 2; csiBuf = ""; }
+      else if (ch === "]") { escState = 3; }
+      else { escState = 0; }
+      continue;
+    }
+    if (escState === 3) {
+      if (code === 0x07) escState = 0;
+      else if (code === 0x1b && text[i + 1] === "\\") { i++; escState = 0; }
+      continue;
+    }
+    if (escState === 2) {
+      if (code >= 0x40 && code <= 0x7e) {
+        const priv = csiBuf.startsWith("?");
+        const raw = priv ? csiBuf.slice(1) : csiBuf;
+        const nums = raw.length ? raw.split(";").map(s => (s === "" ? 0 : parseInt(s, 10) || 0)) : [];
+        if (priv) {
+          if (raw === "2026") {
+            syncBatch = (ch === "h");
+            if (!syncBatch) paint();
+          } else if (raw === "25") {
+            curVisible = (ch === "h");
+          }
+        } else if (ch === "m") {
+          applySgr(nums);
+        } else if (ch === "H" || ch === "f") {
+          curR = Math.max(0, Math.min(rows - 1, (nums[0] || 1) - 1));
+          curC = Math.max(0, Math.min(cols - 1, (nums[1] || 1) - 1));
+        } else if (ch === "K") {
+          const mode = nums[0] || 0;
+          if (mode === 0) clearLineFrom(curR, curC);
+          else if (mode === 2) clearLineFrom(curR, 0);
+        } else if (ch === "J") {
+          for (let y = 0; y < rows; y++) clearLineFrom(y, 0);
+        } else if (ch === "A") curR = Math.max(0, curR - (nums[0] || 1));
+        else if (ch === "B") curR = Math.min(rows - 1, curR + (nums[0] || 1));
+        else if (ch === "C") curC = Math.min(cols - 1, curC + (nums[0] || 1));
+        else if (ch === "D") curC = Math.max(0, curC - (nums[0] || 1));
+        escState = 0;
+      } else {
+        csiBuf += ch;
+      }
+    }
+  }
+  if (!syncBatch) paint();
+}
+
+let paintScheduled = false;
+function paint() {
+  if (paintScheduled) return;
+  paintScheduled = true;
+  requestAnimationFrame(drawNow);
+}
+
+function drawNow() {
+  paintScheduled = false;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = DEF_BG;
+  ctx.fillRect(0, 0, wrap.clientWidth, wrap.clientHeight);
+  ctx.textBaseline = "top";
+  let lastFont = "";
+
+  for (let y = 0; y < rows; y++) {
+    const row = grid[y];
+    const py = y * LINE_H;
+    let x = 0;
+    while (x < cols) {
+      const bg = row[x].bg;
+      let end = x + 1;
+      while (end < cols && row[end].bg === bg) end++;
+      if (bg !== DEF_BG) {
+        ctx.fillStyle = bg;
+        ctx.fillRect(Math.floor(x * cellW), py, Math.ceil((end - x) * cellW) + 1, LINE_H);
+      }
+      x = end;
+    }
+    for (let c = 0; c < cols; c++) {
+      const cell = row[c];
+      if (cell.ch === " " && !cell.u) continue;
+      const font = `${cell.i ? "italic " : ""}${cell.b ? "700 " : ""}${FONT_SIZE}px ${FONT_FAMILY}`;
+      if (font !== lastFont) { ctx.font = font; lastFont = font; }
+      ctx.fillStyle = cell.fg;
+      const px = c * cellW;
+      if (cell.ch !== " ") ctx.fillText(cell.ch, px, py + 3);
+      if (cell.u) ctx.fillRect(px, py + LINE_H - 2, Math.ceil(cellW), 1);
+    }
+  }
+
+  if (curVisible && curR >= 0 && curR < rows && curC >= 0 && curC < cols) {
+    ctx.fillStyle = "#f5e0dc";
+    ctx.fillRect(Math.floor(curC * cellW), curR * LINE_H + 1, 2, LINE_H - 2);
+  }
+}
+
+// Multiplexed JSPI input queue to edit.wasm:
+//   [0x01, ...ttyBytes]  -> keyboard/mouse/OSC
+//   [0x02, ...jsonBody]  -> LSP JSON-RPC reply from finc_lsp.wasm Web Worker
+//   [0x03]               -> 200ms post-edit debounce tick for live didChange
+const enc = new TextEncoder();
+const dec = new TextDecoder("utf-8");
+const inChunks = [];
+const inWaiters = [];
+function pushPacket(kind, payload) {
+  const pkt = new Uint8Array(1 + (payload ? payload.length : 0));
+  pkt[0] = kind;
+  if (payload && payload.length) pkt.set(payload, 1);
+  if (inWaiters.length > 0) inWaiters.shift()(pkt);
+  else inChunks.push(pkt);
+}
+
+let lspDebounceTimer = null;
+function scheduleLspSync() {
+  if (lspDebounceTimer) clearTimeout(lspDebounceTimer);
+  lspDebounceTimer = setTimeout(() => {
+    lspDebounceTimer = null;
+    pushPacket(3, null);
+  }, 220);
+}
+
+function sendTtyStr(s, triggerSync = true) {
+  pushPacket(1, enc.encode(s));
+  if (triggerSync) scheduleLspSync();
+}
+
+function resizeTerminal() {
+  dpr = Math.max(1, window.devicePixelRatio || 1);
+  const w = Math.max(200, wrap.clientWidth);
+  const h = Math.max(160, wrap.clientHeight);
+  canvas.width = Math.floor(w * dpr);
+  canvas.height = Math.floor(h * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  measureCell();
+  const nc = Math.max(20, Math.floor(w / cellW));
+  const nr = Math.max(8, Math.floor(h / LINE_H));
+  if (nr !== rows || nc !== cols) {
+    allocGrid(nr, nc);
+    sendTtyStr(`\x1b]999;${nr};${nc}\x07`, false);
+  }
+  paint();
+}
+
+function encodeKey(e) {
+  const ctrl = e.ctrlKey && !e.metaKey;
+  const alt = e.altKey;
+  const shift = e.shiftKey;
+  const mod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+
+  if (ctrl && !alt) {
+    if (e.key.length === 1) {
+      const lc = e.key.toLowerCase();
+      if (lc >= "a" && lc <= "z") {
+        if (shift && (lc === "c" || lc === "v" || lc === "i" || lc === "r")) return null;
+        return String.fromCharCode(lc.charCodeAt(0) - 96);
+      }
+      if (e.key === " ") return "\x00";
+      if (e.key === "]") return "\x1d";
+      if (e.key === "/") return "\x1f";
+    }
+  }
+  if (alt && !ctrl && e.key.length === 1) {
+    return "\x1b" + e.key;
+  }
+  switch (e.key) {
+    case "Enter": return "\r";
+    case "Backspace": return "\x7f";
+    case "Tab": return shift ? "\x1b[Z" : "\t";
+    case "Escape": return "\x1b";
+    case "ArrowUp": return mod > 1 ? `\x1b[1;${mod}A` : "\x1b[A";
+    case "ArrowDown": return mod > 1 ? `\x1b[1;${mod}B` : "\x1b[B";
+    case "ArrowRight": return mod > 1 ? `\x1b[1;${mod}C` : "\x1b[C";
+    case "ArrowLeft": return mod > 1 ? `\x1b[1;${mod}D` : "\x1b[D";
+    case "Home": return mod > 1 ? `\x1b[1;${mod}H` : "\x1b[H";
+    case "End": return mod > 1 ? `\x1b[1;${mod}F` : "\x1b[F";
+    case "Insert": return mod > 1 ? `\x1b[2;${mod}~` : "\x1b[2~";
+    case "Delete": return mod > 1 ? `\x1b[3;${mod}~` : "\x1b[3~";
+    case "PageUp": return mod > 1 ? `\x1b[5;${mod}~` : "\x1b[5~";
+    case "PageDown": return mod > 1 ? `\x1b[6;${mod}~` : "\x1b[6~";
+    case "F1": return "\x1bOP";
+    case "F2": return "\x1bOQ";
+    case "F3": return "\x1bOR";
+    case "F4": return "\x1bOS";
+    case "F5": return "\x1b[15~";
+    case "F12": return mod > 1 ? `\x1b[24;${mod}~` : "\x1b[24~";
+  }
+  if (!ctrl && !e.metaKey && !alt && e.key.length === 1) return e.key;
+  return null;
+}
+
+window.addEventListener("keydown", (e) => {
+  if (document.activeElement === fileSelect) return;
+  const seq = encodeKey(e);
+  if (seq !== null) {
+    e.preventDefault();
+    sendTtyStr(seq, true);
+  }
+});
+
+window.addEventListener("paste", (e) => {
+  const txt = e.clipboardData?.getData("text/plain");
+  if (txt) {
+    e.preventDefault();
+    sendTtyStr(txt, true);
+  }
+});
+
+function mouseCoords(e) {
+  const rect = canvas.getBoundingClientRect();
+  const c = Math.max(1, Math.min(cols, Math.floor((e.clientX - rect.left) / cellW) + 1));
+  const r = Math.max(1, Math.min(rows, Math.floor((e.clientY - rect.top) / LINE_H) + 1));
+  return [c, r];
+}
+let mouseDown = false;
+canvas.addEventListener("mousedown", (e) => {
+  canvas.focus();
+  if (e.button !== 0) return;
+  mouseDown = true;
+  const [c, r] = mouseCoords(e);
+  sendTtyStr(`\x1b[<0;${c};${r}M`, false);
+});
+window.addEventListener("mousemove", (e) => {
+  if (!mouseDown) return;
+  const [c, r] = mouseCoords(e);
+  sendTtyStr(`\x1b[<32;${c};${r}M`, false);
+});
+window.addEventListener("mouseup", (e) => {
+  if (!mouseDown) return;
+  mouseDown = false;
+  const [c, r] = mouseCoords(e);
+  sendTtyStr(`\x1b[<0;${c};${r}m`, false);
+});
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const [c, r] = mouseCoords(e);
+  const btn = e.deltaY < 0 ? 64 : 65;
+  sendTtyStr(`\x1b[<${btn};${c};${r}M`, false);
+}, { passive: false });
+
+// Toolbar shortcuts
+document.getElementById("btnPalette").onclick = () => { canvas.focus(); sendTtyStr("\x10", false); };
+document.getElementById("btnHover").onclick = () => { canvas.focus(); sendTtyStr("\x1bk", false); };
+document.getElementById("btnDef").onclick = () => { canvas.focus(); sendTtyStr("\x1bg", false); };
+document.getElementById("btnRefs").onclick = () => { canvas.focus(); sendTtyStr("\x1br", false); };
+document.getElementById("btnDatalog").onclick = () => { canvas.focus(); sendTtyStr("\x10?", false); };
+document.getElementById("btnFind").onclick = () => { canvas.focus(); sendTtyStr("\x06", false); };
+document.getElementById("btnSave").onclick = () => { canvas.focus(); sendTtyStr("\x13", false); };
+fileSelect.onchange = () => {
+  const p = fileSelect.value;
+  if (p) sendTtyStr(`\x1b]998;${p}\x07`, false);
+  canvas.focus();
+};
+
+// Workspace file cache (works with BOTH server.mjs `/api/*` AND static `./files.txt` + `./sources/*`)
+const workspaceFiles = new Map();
+let fileListText = "";
+
+async function preloadWorkspace() {
+  let r = await fetch("./files.txt").catch(() => null);
+  let staticMode = true;
+  if (!r || !r.ok) {
+    r = await fetch("/api/files");
+    staticMode = false;
+  }
+  fileListText = await r.text();
+  const files = fileListText.split("\n").filter(Boolean);
+  fileSelect.innerHTML = "";
+  await Promise.all(
+    files.map(async (f) => {
+      const opt = document.createElement("option");
+      opt.value = f;
+      opt.textContent = f;
+      if (f === "main.fc") opt.selected = true;
+      fileSelect.appendChild(opt);
+      try {
+        const saved = localStorage.getItem("finc_kv:" + f);
+        if (saved !== null) {
+          workspaceFiles.set(f, enc.encode(saved));
+          return;
+        }
+      } catch {}
+      const url = staticMode ? `./sources/${f}` : `/api/file?path=${encodeURIComponent(f)}`;
+      const fr = await fetch(url);
+      if (fr.ok) workspaceFiles.set(f, new Uint8Array(await fr.arrayBuffer()));
+    })
+  );
+}
+
+window.addEventListener("resize", resizeTerminal);
+
+async function main() {
+  const hasJSPI = typeof WebAssembly.Suspending === "function" && typeof WebAssembly.promising === "function";
+  if (!hasJSPI) {
+    jspiBadge.textContent = "JSPI unavailable";
+    jspiBadge.className = "pill warn";
+    bannerTitle.textContent = "WebAssembly JSPI (WebAssembly.Suspending) is not enabled in this browser.";
+    bannerSub.textContent = "Use Chrome 137+, Edge 137+, or launch Chrome with --enable-features=WebAssemblyJSPromiseIntegration.";
+    return;
+  }
+  jspiBadge.textContent = "WASM 3.0 + JSPI";
+  jspiBadge.className = "pill ok";
+
+  allocGrid(36, 110);
+  resizeTerminal();
+  await preloadWorkspace();
+  canvas.focus();
+
+  // Start finc_lsp.wasm in a dedicated Web Worker (zero UI blocking!)
+  const lspWorker = new Worker(new URL("./lsp_worker.mjs", import.meta.url), { type: "module" });
+  lspWorker.onmessage = (ev) => {
+    const m = ev.data;
+    if (!m) return;
+    if (m.type === "ready") {
+      lspBadge.textContent = "LSP: finc_lsp.wasm";
+      lspBadge.className = "pill ok";
+    } else if (m.type === "lsp_msg") {
+      const body = m.body instanceof Uint8Array ? m.body : new Uint8Array(m.body);
+      pushPacket(2, body);
+    } else if (m.type === "vfs_write") {
+      const data = m.bytes instanceof Uint8Array ? m.bytes : new Uint8Array(m.bytes);
+      workspaceFiles.set(m.path, data);
+    } else if (m.type === "error") {
+      lspBadge.textContent = "LSP: error";
+      lspBadge.className = "pill warn";
+      console.error("finc_lsp.wasm worker error:", m.message);
+    }
+  };
+  const vfsPayload = {};
+  for (const [k, v] of workspaceFiles.entries()) vfsPayload[k] = v;
+  lspWorker.postMessage({
+    type: "boot",
+    wasmUrl: new URL("./finc_lsp.wasm", import.meta.url).href,
+    vfs: vfsPayload,
+  });
+
+  const t0 = performance.now();
+  await runFinCore("./edit.wasm", {
+    printStdout: false,
+    fetch: async (url) => {
+      if (url === "/api/files") {
+        const b = enc.encode(fileListText);
+        return { status: 200, async arrayBuffer() { return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); } };
+      }
+      if (url.startsWith("/api/file?path=")) {
+        const p = decodeURIComponent(url.slice("/api/file?path=".length));
+        const cached = workspaceFiles.get(p);
+        if (cached) {
+          return { status: 200, async arrayBuffer() { return cached.buffer.slice(cached.byteOffset, cached.byteOffset + cached.byteLength); } };
+        }
+        return { status: 404, async arrayBuffer() { return new ArrayBuffer(0); } };
+      }
+      return fetch(url);
+    },
+    onStreamOpen: async (target) => {
+      if (target === "tty://edit") {
+        return {
+          write(u8) {
+            if (!banner.classList.contains("hidden")) {
+              banner.classList.add("hidden");
+              const ms = Math.round(performance.now() - t0);
+              jspiBadge.textContent = `WASM 3.0 + JSPI · ${ms}ms`;
+            }
+            feedAnsi(dec.decode(u8));
+            return u8.length;
+          },
+          async read() {
+            if (inChunks.length > 0) return inChunks.shift();
+            return new Promise((resolve) => inWaiters.push(resolve));
+          },
+          close() {},
+        };
+      }
+      if (target === "lsp://finc") {
+        return {
+          write(u8) {
+            const copy = u8.slice();
+            const head = dec.decode(copy.subarray(0, Math.min(copy.length, 400)));
+            const dm = head.match(/"method":"textDocument\/didOpen".*?"uri":"file:\/\/([^"]+)"/);
+            if (dm && dm[1]) {
+              const rawPath = dm[1];
+              const rel = rawPath.startsWith("/workspace/") ? rawPath.slice("/workspace/".length) : rawPath;
+              if (!Array.from(fileSelect.options).some((o) => o.value === rel)) {
+                const opt = document.createElement("option");
+                opt.value = rel;
+                const stdIdx = rel.indexOf("/std/");
+                opt.textContent = stdIdx >= 0 ? rel.slice(stdIdx + 1) : rel;
+                fileSelect.appendChild(opt);
+              }
+              if (fileSelect.value !== rel) fileSelect.value = rel;
+            }
+            lspWorker.postMessage({ type: "lsp_send", bytes: copy }, [copy.buffer]);
+            return u8.length;
+          },
+          async read() { return null; },
+          close() { lspWorker.terminate(); },
+        };
+      }
+      return null;
+    },
+  });
+}
+
+main().catch((err) => {
+  banner.classList.remove("hidden");
+  bannerTitle.textContent = "Failed to start fincore-edit.wasm";
+  bannerSub.textContent = String((err && err.stack) || err);
+});
+</script>
+</body>
+</html>

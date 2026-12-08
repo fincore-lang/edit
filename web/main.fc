@@ -1,0 +1,497 @@
+// fincore-edit for WebAssembly 3.0 + JSPI (`finc_host.mjs`) with live in-browser `finc_lsp.wasm`!
+//
+// Runs BOTH:
+//   1. The 100% pure-FinCore `edit` engine (Persistent SumTree, TrueColor ANSI
+//      renderer, syntax highlighter, fuzzy Command Palette, project-wide
+//      `std/datalog` CodeGraph, undo/redo, live search, mouse/keyboard input)
+//   2. Live JSON-RPC 2.0 LSP (`edit/lsp/protocol.fc`) wired to `finc_lsp.wasm`
+//      running in a browser Web Worker (real-time diagnostics, Alt+K rich hover,
+//      F12/Alt+G go-to-definition, Alt+R find references)!
+package main on wasm32 || web
+
+import (
+	"std/wasm"
+	"github.com/fincore-lang/edit/buffer"
+	"github.com/fincore-lang/edit/core"
+	"github.com/fincore-lang/edit/input"
+	"github.com/fincore-lang/edit/lsp"
+	"github.com/fincore-lang/edit/syntax"
+)
+
+const (
+	WebEditVersion = "0.4.2-wasm3-lsp"
+
+	MsgKindTTY  byte = 1
+	MsgKindLSP  byte = 2
+	MsgKindTick byte = 3
+)
+
+// Zero-cost BSS static storage in WebAssembly linear memory (0 bytes in .wasm!).
+var (
+	st        core.EditorStorage
+	inBuf     [65536]byte
+	urlBuf    [512]byte
+	fileListB [16384]byte
+	lspUriBuf [512]byte
+	lspUriLen usize
+	lspNextID i64 = 1
+	lspDocVer u64 = 1
+	lspHovID  i64 = 0
+	lspDefID  i64 = 0
+	lspRefID  i64 = 0
+	lspSymID  i64 = 0
+	lspMsg    lsp.ParsedMsg
+	lspSyms   lsp.SymbolList
+)
+
+func isCodeLang(lang u8) bool {
+	return lang == syntax.LangFinCore || lang == syntax.LangGo || lang == syntax.LangRust || lang == syntax.LangPython || lang == syntax.LangC
+}
+
+func stripWorkspacePrefix(p const []byte) const []byte {
+	const pref = "/workspace/"
+	pb := const []byte(pref)
+	if len(p) > len(pb) {
+		ok := true
+		for i := usize(0); i < len(pb); i++ {
+			if p[i] != pb[i] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return p[len(pb):]
+		}
+	}
+	return p
+}
+
+func setLspUri(path const []byte) const []byte {
+	rel := stripWorkspacePrefix(path)
+	if len(rel) > 0 && rel[0] == '/' {
+		lspUriLen = formatTo(lspUriBuf[:], "file://%s", rel)
+	} else {
+		lspUriLen = formatTo(lspUriBuf[:], "file:///workspace/%s", rel)
+	}
+	return lspUriBuf[:lspUriLen]
+}
+
+func lspDocBytes(ed *core.Editor, dst []byte) const []byte {
+	n := ed.Buf.CopyRange(0, ed.Buf.Len(), dst)
+	return dst[:n]
+}
+
+func lspSendInit(lspOut i32) {
+	if lspOut <= 0 {
+		return
+	}
+	id := lspNextID
+	lspNextID++
+	n1 := lsp.BuildInitialize(id, const []byte("file:///workspace"), st.LspOut[:])
+	if n1 > 0 {
+		_ = wasm.StreamWrite(lspOut, st.LspOut[:n1])
+	}
+	n2 := lsp.BuildInitialized(st.LspOut[:])
+	if n2 > 0 {
+		_ = wasm.StreamWrite(lspOut, st.LspOut[:n2])
+	}
+}
+
+func lspSendDidOpen(ed *core.Editor, lspOut i32) {
+	if lspOut <= 0 || ed.Lang != syntax.LangFinCore || ed.FileNameLen == 0 {
+		return
+	}
+	uri := setLspUri(ed.FileName[:ed.FileNameLen])
+	lspDocVer = 1
+	ed.LspSyncVer = ed.Buf.Version()
+	doc := lspDocBytes(ed, st.FrameBuf[:])
+	n := lsp.BuildDidOpen(uri, lspDocVer, doc, doc[:0], st.LspScratch[:], st.LspOut[:])
+	if n > 0 {
+		_ = wasm.StreamWrite(lspOut, st.LspOut[:n])
+	}
+}
+
+func lspSyncIfDirty(ed *core.Editor, lspOut i32) {
+	if lspOut <= 0 || ed.Lang != syntax.LangFinCore || lspUriLen == 0 {
+		return
+	}
+	if ed.Buf.Version() == ed.LspSyncVer {
+		return
+	}
+	ed.LspSyncVer = ed.Buf.Version()
+	lspDocVer++
+	doc := lspDocBytes(ed, st.FrameBuf[:])
+	n := lsp.BuildDidChange(lspUriBuf[:lspUriLen], lspDocVer, doc, doc[:0], st.LspScratch[:], st.LspOut[:])
+	if n > 0 {
+		_ = wasm.StreamWrite(lspOut, st.LspOut[:n])
+	}
+}
+
+func fetchFileBytes(path const []byte, dst []byte) (usize, bool) {
+	rel := stripWorkspacePrefix(path)
+	// Prefer browser-saved KV version if the user pressed Ctrl+S earlier
+	if nKV, okKV := wasm.KVGet(string(rel), dst); okKV {
+		return nKV, true
+	}
+	un := formatTo(urlBuf[:], "/api/file?path=%s", rel)
+	status, n, err := wasm.Fetch("GET", string(urlBuf[:un]), const []byte(""), dst)
+	if err != nil || status != 200 {
+		return 0, false
+	}
+	return n, true
+}
+
+func openWebFile(ed *core.Editor, lspOut i32, path const []byte, startLine usize) {
+	rel := stripWorkspacePrefix(path)
+	resCap := len(st.PageData)
+	nRead, ok := fetchFileBytes(rel, st.PageData[:resCap])
+	if !ok {
+		ed.SetFileName(rel)
+		ed.LargeMode = false
+		ed.ReadOnly = false
+		ed.FileTotalSize = 0
+		ed.WindowOff = 0
+		_ = ed.Buf.AdoptOrigPrefix(0)
+		ed.Lines.SyncST(&ed.Buf)
+		ed.SetStatusStr("New file (Ctrl+S saves to browser storage)")
+		ed.NeedRedraw = true
+		return
+	}
+	ed.SetFileName(rel)
+	ed.LargeMode = false
+	ed.ReadOnly = false
+	ed.FileTotalSize = u64(nRead)
+	ed.WindowOff = 0
+	ed.Diags.Count = 0
+	ed.Diags.ErrCount = 0
+	ed.Diags.WrnCount = 0
+	ed.HoverLen = 0
+	_ = ed.Buf.AdoptOrigPrefix(nRead)
+	ed.Lines.SyncST(&ed.Buf)
+	ed.Cursor = 0
+	ed.ScrollRow = 0
+	ed.ScrollCol = 0
+	ed.HasAnchor = false
+	ed.HasDesired = false
+	if startLine > 0 {
+		ed.JumpToLine(startLine)
+	}
+	var msg [160]byte
+	mn := formatTo(msg[:], "WASM 3.0 + JSPI + LSP | %s (%d lines, %d B)", rel, u64(ed.Lines.LineCount()), u64(ed.Buf.Len()))
+	ed.SetStatus(msg[:mn])
+	ed.NeedRedraw = true
+	lspSendDidOpen(ed, lspOut)
+}
+
+func saveWebFile(ed *core.Editor, lspOut i32) {
+	if ed.FileNameLen == 0 || ed.ReadOnly {
+		return
+	}
+	path := ed.FileName[:ed.FileNameLen]
+	docLen := ed.Buf.Len()
+	if docLen > len(st.LspScratch) {
+		ed.SetStatusStr("Save failed (buffer too large)")
+		ed.NeedRedraw = true
+		return
+	}
+	n := ed.Buf.CopyRange(0, docLen, st.LspScratch[:])
+	if wasm.KVSet(string(path), st.LspScratch[:n]) {
+		ed.Buf.MarkSaved()
+		lspSyncIfDirty(ed, lspOut)
+		if lspOut > 0 && lspUriLen > 0 {
+			ns := lsp.BuildDidSave(lspUriBuf[:lspUriLen], st.LspOut[:])
+			if ns > 0 {
+				_ = wasm.StreamWrite(lspOut, st.LspOut[:ns])
+			}
+		}
+		var msg [160]byte
+		mn := formatTo(msg[:], "Saved %d bytes to browser KV (%s)", u64(n), path)
+		ed.SetStatus(msg[:mn])
+	} else {
+		ed.SetStatusStr("Save failed")
+	}
+	ed.NeedRedraw = true
+}
+
+func scanWebWorkspace(ed *core.Editor) {
+	ed.Files.Reset()
+	status, nList, err := wasm.Fetch("GET", "/api/files", const []byte(""), fileListB[:])
+	if err == nil && status == 200 && nList > 0 {
+		pos := usize(0)
+		for iter := usize(0); iter < 1024 && pos < nList && ed.Files.Count < core.MaxWorkspaceFiles; iter++ {
+			nl := pos
+			for nl < nList && fileListB[nl] != '\n' {
+				nl++
+			}
+			line := fileListB[pos:nl]
+			pos = nl + 1
+			if len(line) > 0 {
+				_ = ed.Files.Add(line)
+			}
+		}
+	}
+
+	ed.WsSymbols.Reset()
+	curFile := ed.FileName[:ed.FileNameLen]
+	curIdx := core.CurBufFileIdx
+	if len(curFile) > 0 {
+		for i := usize(0); i < ed.Files.Count; i++ {
+			fp := ed.Files.Get(i)
+			if core.EndsWithPath(curFile, fp) && core.EndsWithPath(fp, curFile) {
+				curIdx = u16(i)
+				break
+			}
+		}
+	}
+
+	core.ScanBufferWorkspaceSymbols(&ed.Buf, &ed.Lines, ed.Lang, curIdx, &ed.WsSymbols)
+	for i := usize(0); i < ed.Files.Count && ed.WsSymbols.Count < core.MaxWorkspaceSymbols; i++ {
+		if u16(i) == curIdx {
+			continue
+		}
+		fp := ed.Files.Get(i)
+		lang := syntax.DetectLang(fp)
+		if !isCodeLang(lang) {
+			continue
+		}
+		if nRead, ok := fetchFileBytes(fp, st.LspScratch[:]); ok && nRead > 0 {
+			core.ScanBytesWorkspaceSymbols(st.LspScratch[:nRead], lang, u16(i), &ed.WsSymbols)
+		}
+	}
+
+	ed.Graph.RegisterSymbols(&ed.WsSymbols)
+	core.ScanBufferCodeGraph(&ed.Buf, &ed.Lines, ed.Lang, curIdx, &ed.WsSymbols, &ed.Graph)
+	for i := usize(0); i < ed.Files.Count; i++ {
+		if u16(i) == curIdx {
+			continue
+		}
+		fp := ed.Files.Get(i)
+		lang := syntax.DetectLang(fp)
+		if !isCodeLang(lang) {
+			continue
+		}
+		if nRead, ok := fetchFileBytes(fp, st.LspScratch[:]); ok && nRead > 0 {
+			core.ScanBytesCodeGraph(st.LspScratch[:nRead], lang, u16(i), &ed.WsSymbols, &ed.Graph)
+		}
+	}
+	ed.Graph.Solve()
+	ed.RefreshDatalogMetrics()
+}
+
+func parseUint(b const []byte) usize {
+	var v usize = 0
+	for i := usize(0); i < len(b); i++ {
+		if b[i] < '0' || b[i] > '9' {
+			break
+		}
+		v = v*10 + usize(b[i]-'0')
+	}
+	return v
+}
+
+// handleHostControl parses custom OSC packets sent by index.html:
+//   \x1b]999;ROWS;COLS\x07  -> terminal resize
+//   \x1b]998;PATH\x07       -> open file from top bar
+func handleHostControl(ed *core.Editor, lspOut i32, buf const []byte) usize {
+	if len(buf) < 6 || buf[0] != 0x1b || buf[1] != ']' {
+		return 0
+	}
+	bel := usize(0)
+	for i := usize(2); i < len(buf); i++ {
+		if buf[i] == 0x07 {
+			bel = i
+			break
+		}
+	}
+	if bel == 0 {
+		return 0
+	}
+	body := buf[2:bel]
+	if len(body) > 4 && body[0] == '9' && body[1] == '9' && body[2] == '9' && body[3] == ';' {
+		rest := body[4:]
+		semi := usize(0)
+		for i := usize(0); i < len(rest); i++ {
+			if rest[i] == ';' {
+				semi = i
+				break
+			}
+		}
+		if semi > 0 && semi+1 < len(rest) {
+			nr := parseUint(rest[:semi])
+			nc := parseUint(rest[semi+1:])
+			if nr >= 8 && nc >= 20 {
+				ed.ScreenRows = nr
+				ed.ScreenCols = nc
+				ed.NeedRedraw = true
+			}
+		}
+		return bel + 1
+	}
+	if len(body) > 4 && body[0] == '9' && body[1] == '9' && body[2] == '8' && body[3] == ';' {
+		path := body[4:]
+		if len(path) > 0 {
+			openWebFile(ed, lspOut, path, 0)
+			scanWebWorkspace(ed)
+			ed.NeedRedraw = true
+		}
+		return bel + 1
+	}
+	return 0
+}
+
+func main() error {
+	var ed core.Editor
+	ed.Buf = buffer.NewSumTree(st.PageData[:], st.AddTail[:], st.Nodes[:], st.Versions[:])
+	ed.Lines = buffer.NewLineIndex(st.Lines[:])
+	ed.ClipBuf = st.ClipOsc[:]
+	ed.Files.Arena = st.FilesArena[:]
+	ed.WsSymbols.Arena = st.SymsArena[:]
+	ed.InitDefaults(36, 110)
+
+	tty := wasm.StreamOpen("tty://edit")
+	if tty <= 0 {
+		return ErrIO
+	}
+	lspOut := wasm.StreamOpen("lsp://finc")
+	if lspOut > 0 {
+		ed.LspActive = true
+		lspSendInit(lspOut)
+	}
+
+	openWebFile(&ed, lspOut, const []byte("main.fc"), 0)
+	scanWebWorkspace(&ed)
+	ed.SetStatusStr("fincore-edit v" + WebEditVersion + " — Ctrl+P Palette  Alt+K Hover  F12 Def  Alt+R Refs  Ctrl+S Save")
+	ed.NeedRedraw = true
+
+	for iter := u64(0); iter < 1_000_000_000 && !ed.WantQuit; iter++ {
+		if ed.NeedRedraw {
+			nFrame := ed.Render(st.FrameBuf[:])
+			if nFrame > 0 {
+				_ = wasm.StreamWrite(tty, st.FrameBuf[:nFrame])
+			}
+		}
+
+		// Suspends the native Wasm stack via JSPI until TTY input, LSP reply, or debounce tick arrives!
+		nIn := wasm.StreamRead(tty, inBuf[:])
+		if nIn <= 0 {
+			break
+		}
+		limit := usize(nIn)
+		kind := inBuf[0]
+
+		if kind == MsgKindLSP {
+			if limit > 1 {
+				lsp.ParseMessage(inBuf[1:limit], lspHovID, lspDefID, lspRefID, lspSymID, &ed.Diags, &ed.Refs, &lspSyms, &lspMsg)
+				ed.ApplyLspMsg(&lspMsg)
+				if ed.WantOpenFile {
+					ed.WantOpenFile = false
+					ed.OpenPreview = false
+					ed.OpenUseScroll = false
+					if ed.OpenPathLen > 0 {
+						var target [core.MaxFileNameLen]byte
+						tLen := core.CopyClamp(target[:], ed.OpenPathBuf[:ed.OpenPathLen])
+						tLine := ed.OpenLine
+						openWebFile(&ed, lspOut, target[:tLen], tLine)
+						scanWebWorkspace(&ed)
+					}
+				}
+			}
+			continue
+		}
+
+		if kind == MsgKindTick {
+			if !ed.RefsOpen && !ed.PalOpen && !ed.LargeMode && lspOut > 0 {
+				lspSyncIfDirty(&ed, lspOut)
+			}
+			continue
+		}
+
+		// MsgKindTTY (or raw fallback if kind != 1/2/3)
+		pos := usize(0)
+		if kind == MsgKindTTY {
+			pos = 1
+		}
+		for step := usize(0); step < limit && pos < limit; step++ {
+			if ctrl := handleHostControl(&ed, lspOut, inBuf[pos:limit]); ctrl > 0 {
+				pos += ctrl
+				continue
+			}
+			ev, consumed := input.ParseNext(inBuf[pos:limit])
+			if consumed == 0 {
+				break
+			}
+			pos += consumed
+			ed.HandleEvent(ev)
+			if ed.WantSave {
+				ed.WantSave = false
+				saveWebFile(&ed, lspOut)
+				scanWebWorkspace(&ed)
+			}
+			if ed.WantHover {
+				ed.WantHover = false
+				if lspOut > 0 && lspUriLen > 0 {
+					lspSyncIfDirty(&ed, lspOut)
+					lspHovID = lspNextID
+					lspNextID++
+					nh := lsp.BuildPosRequest(lspHovID, "textDocument/hover", lspUriBuf[:lspUriLen], ed.HoverLine, ed.HoverCol, st.LspOut[:])
+					if nh > 0 {
+						_ = wasm.StreamWrite(lspOut, st.LspOut[:nh])
+					}
+				}
+			}
+			if ed.WantDef {
+				ed.WantDef = false
+				if lspOut > 0 && lspUriLen > 0 {
+					lspSyncIfDirty(&ed, lspOut)
+					lspDefID = lspNextID
+					lspNextID++
+					nd := lsp.BuildPosRequest(lspDefID, "textDocument/definition", lspUriBuf[:lspUriLen], ed.DefLine, ed.DefCol, st.LspOut[:])
+					if nd > 0 {
+						_ = wasm.StreamWrite(lspOut, st.LspOut[:nd])
+					}
+				}
+			}
+			if ed.WantRefs {
+				ed.WantRefs = false
+				if lspOut > 0 && lspUriLen > 0 {
+					lspSyncIfDirty(&ed, lspOut)
+					lspRefID = lspNextID
+					lspNextID++
+					nr := lsp.BuildReferencesRequest(lspRefID, lspUriBuf[:lspUriLen], ed.RefsLine, ed.RefsCol, true, st.LspOut[:])
+					if nr > 0 {
+						_ = wasm.StreamWrite(lspOut, st.LspOut[:nr])
+					}
+				}
+			}
+			if ed.WantScanFiles {
+				ed.WantScanFiles = false
+				scanWebWorkspace(&ed)
+				if ed.PalOpen {
+					ed.RefreshPalette()
+				}
+			}
+			if ed.WantOpenFile {
+				ed.WantOpenFile = false
+				ed.OpenPreview = false
+				ed.OpenUseScroll = false
+				if ed.OpenPathLen > 0 {
+					var target [core.MaxFileNameLen]byte
+					tLen := core.CopyClamp(target[:], ed.OpenPathBuf[:ed.OpenPathLen])
+					tLine := ed.OpenLine
+					openWebFile(&ed, lspOut, target[:tLen], tLine)
+					scanWebWorkspace(&ed)
+				}
+			}
+			if ed.WantQuit {
+				ed.WantQuit = false
+				ed.SetStatusStr("Running in browser tab (Ctrl+P Palette, Alt+K Hover, F12 Def, Ctrl+S Save)")
+				ed.NeedRedraw = true
+			}
+		}
+	}
+	if lspOut > 0 {
+		wasm.StreamClose(lspOut)
+	}
+	wasm.StreamClose(tty)
+	return nil
+}
