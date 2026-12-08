@@ -109,7 +109,7 @@ func classifyWord(lang u8, w const []byte) u8 {
 			strings.EqualStr(w, "var") || strings.EqualStr(w, "if") || strings.EqualStr(w, "else") || strings.EqualStr(w, "for") ||
 			strings.EqualStr(w, "range") || strings.EqualStr(w, "match") || strings.EqualStr(w, "select") || strings.EqualStr(w, "case") ||
 			strings.EqualStr(w, "default") || strings.EqualStr(w, "return") || strings.EqualStr(w, "break") || strings.EqualStr(w, "continue") ||
-			strings.EqualStr(w, "defer") || strings.EqualStr(w, "scope") || strings.EqualStr(w, "unsafe") || strings.EqualStr(w, "extern") ||
+			strings.EqualStr(w, "defer") || strings.EqualStr(w, "scope") || strings.EqualStr(w, "extern") ||
 			strings.EqualStr(w, "export") || strings.EqualStr(w, "on") || strings.EqualStr(w, "where") || strings.EqualStr(w, "decreases") ||
 			strings.EqualStr(w, "comptime") || strings.EqualStr(w, "datalog") || strings.EqualStr(w, "flow") || strings.EqualStr(w, "using") ||
 			strings.EqualStr(w, "query") || strings.EqualStr(w, "true") || strings.EqualStr(w, "false") || strings.EqualStr(w, "nil") {
@@ -121,8 +121,9 @@ func classifyWord(lang u8, w const []byte) u8 {
 			strings.EqualStr(w, "bool") || strings.EqualStr(w, "byte") || strings.EqualStr(w, "string") || strings.EqualStr(w, "error") ||
 			strings.EqualStr(w, "any") || strings.EqualStr(w, "Stdio") || strings.EqualStr(w, "FS") || strings.EqualStr(w, "Env") ||
 			strings.EqualStr(w, "Net") || strings.EqualStr(w, "Clock") || strings.EqualStr(w, "Signals") || strings.EqualStr(w, "Syscall") ||
-			strings.EqualStr(w, "Mem") || strings.EqualStr(w, "Guarded") || strings.EqualStr(w, "Unsafe") || strings.EqualStr(w, "Exec") ||
+			strings.EqualStr(w, "Mem") || strings.EqualStr(w, "Guarded") || strings.EqualStr(w, "FFI") || strings.EqualStr(w, "MMIO") || strings.EqualStr(w, "Exec") ||
 			strings.EqualStr(w, "Globals") || strings.EqualStr(w, "Pure") || strings.EqualStr(w, "Slab") || strings.EqualStr(w, "Proc") ||
+			strings.EqualStr(w, "FD") || strings.EqualStr(w, "MemMap") || strings.EqualStr(w, "Thread") ||
 			strings.EqualStr(w, "Conn") || strings.EqualStr(w, "Listener") || strings.EqualStr(w, "Context") || strings.EqualStr(w, "Scope") ||
 			strings.EqualStr(w, "FiberScope") || strings.EqualStr(w, "ParScope") || strings.EqualStr(w, "Atomic") || strings.EqualStr(w, "Slot") ||
 			strings.EqualStr(w, "Signal") || strings.EqualStr(w, "CancelFunc") || strings.EqualStr(w, "ExitStatus") {
@@ -130,14 +131,14 @@ func classifyWord(lang u8, w const []byte) u8 {
 		}
 		if strings.EqualStr(w, "len") || strings.EqualStr(w, "cap") || strings.EqualStr(w, "copy") || strings.EqualStr(w, "formatTo") ||
 			strings.EqualStr(w, "bytesEqual") ||
-			strings.EqualStr(w, "slicePtr") || strings.EqualStr(w, "ptrAddr") || strings.EqualStr(w, "cstr") || strings.EqualStr(w, "panic") ||
+			strings.EqualStr(w, "ffiSlicePtr") || strings.EqualStr(w, "ffiPtr") || strings.EqualStr(w, "cstr") || strings.EqualStr(w, "panic") ||
+			strings.EqualStr(w, "memMapAlloc") || strings.EqualStr(w, "memMapFree") || strings.EqualStr(w, "memMapAs") || strings.EqualStr(w, "memMapAsSlice") ||
+			strings.EqualStr(w, "stackSizeOf") || strings.EqualStr(w, "envSizeOf") || strings.EqualStr(w, "cloneClosure") ||
 			strings.EqualStr(w, "min") || strings.EqualStr(w, "max") || strings.EqualStr(w, "grad") || strings.EqualStr(w, "jvp") ||
 			strings.EqualStr(w, "stopGrad") || strings.EqualStr(w, "embed") || strings.EqualStr(w, "embedBytes") ||
 			strings.EqualStr(w, "NewContext") || strings.EqualStr(w, "NewScope") || strings.EqualStr(w, "NewFiberScope") ||
 			strings.EqualStr(w, "NewParScope") || strings.EqualStr(w, "Cancelled") || strings.EqualStr(w, "spirvBytes") ||
-			strings.EqualStr(w, "wgslSource") || strings.EqualStr(w, "cFuncPtr") || strings.EqualStr(w, "mmioRead8") ||
-			strings.EqualStr(w, "mmioWrite8") || strings.EqualStr(w, "mmioRead16") || strings.EqualStr(w, "mmioWrite16") ||
-			strings.EqualStr(w, "mmioRead32") || strings.EqualStr(w, "mmioWrite32") ||
+			strings.EqualStr(w, "wgslSource") || strings.EqualStr(w, "cFuncPtr") ||
 			strings.EqualStr(w, "FiberPark") || strings.EqualStr(w, "FiberParkTimeout") || strings.EqualStr(w, "FiberWake") || strings.EqualStr(w, "FiberYield") {
 			return TokBuiltin
 		}

@@ -31,8 +31,8 @@ const (
 	CapExec   u16 = 8
 	CapNet    u16 = 16
 	CapMem    u16 = 32
-	CapDiv    u16 = 64
-	CapUnsafe u16 = 128
+	CapDiv u16 = 64
+	CapFFI u16 = 128
 
 	// Datalog palette query modes (used by `?` in Command Palette)
 	DLQueryMenu    u8 = 0
@@ -141,8 +141,8 @@ func detectLineCaps(line const []byte) u16 {
 	if strings.ContainsStr(line, "with Guarded") || strings.ContainsStr(line, ", Guarded") {
 		caps |= CapDiv
 	}
-	if strings.ContainsStr(line, "unsafe") || strings.ContainsStr(line, "Unsafe") {
-		caps |= CapUnsafe
+	if strings.ContainsStr(line, "with FFI") || strings.ContainsStr(line, ", FFI") {
+		caps |= CapFFI
 	}
 	return caps
 }
@@ -291,9 +291,6 @@ func ScanBufferCodeGraph(buf *buffer.SumTree, lines *buffer.LineIndex, lang u8, 
 			continue
 		}
 		if hasCur {
-			if strings.ContainsStr(line, "unsafe {") || strings.ContainsStr(line, "unsafe{") {
-				g.DirectCaps[usize(curFn)] |= CapUnsafe
-			}
 			g.scanBodyLineCalls(ws, curFn, fileIdx, line)
 		}
 	}
@@ -333,9 +330,6 @@ func ScanBytesCodeGraph(src const []byte, lang u8, fileIdx u16, ws const *Worksp
 					_ = g.Entries.Insert(curFn)
 				}
 			} else if hasCur {
-				if strings.ContainsStr(line, "unsafe {") || strings.ContainsStr(line, "unsafe{") {
-					g.DirectCaps[usize(curFn)] |= CapUnsafe
-				}
 				g.scanBodyLineCalls(ws, curFn, fileIdx, line)
 			}
 		}
@@ -483,8 +477,8 @@ func (g const *CodeGraph) ComputeCallees(targetFn u16, out *datalog.Unary[MaxGra
 // FormatCaps writes a compact comma-separated list of capability flags into `dst`.
 func FormatCaps(caps u16, dst []byte) usize {
 	pos := usize(0)
-	if (caps & CapUnsafe) != 0 {
-		pos = appendCapTag(dst, pos, "Unsafe")
+	if (caps & CapFFI) != 0 {
+		pos = appendCapTag(dst, pos, "FFI")
 	}
 	if (caps & CapExec) != 0 {
 		pos = appendCapTag(dst, pos, "Exec")
@@ -545,8 +539,8 @@ func ParseCapFlag(q const []byte) u16 {
 	if strings.EqualFoldStr(q, "guarded") || strings.EqualFoldStr(q, "div") {
 		return CapDiv
 	}
-	if strings.EqualFoldStr(q, "unsafe") {
-		return CapUnsafe
+	if strings.EqualFoldStr(q, "ffi") {
+		return CapFFI
 	}
 	return 0
 }

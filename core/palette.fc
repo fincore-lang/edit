@@ -614,7 +614,7 @@ func (ed *Editor) evalDatalogPalette(filter const []byte) {
 		bit := ParseCapFlag(arg)
 		if bit == 0 && len(arg) == 0 {
 			// Default: show all functions reaching any OS capability
-			bit = CapStdio | CapFS | CapEnv | CapExec | CapNet | CapMem | CapDiv | CapUnsafe
+			bit = CapStdio | CapFS | CapEnv | CapExec | CapNet | CapMem | CapDiv | CapFFI
 		}
 		ed.PalDLCapBit = bit
 		if bit != 0 {
